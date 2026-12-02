@@ -121,6 +121,26 @@ function sendJson(res, status, obj, req = null) {
   res.end(buf);
 }
 
+function sendPrecompressedJson(res, status, wire, req = null) {
+  if (wire.gzBuf && canGzip(req)) {
+    res.writeHead(status, {
+      ...SECURITY_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Encoding': 'gzip',
+      'Vary': 'Accept-Encoding',
+      'Cache-Control': 'no-store',
+    });
+    res.end(wire.gzBuf);
+    return;
+  }
+  res.writeHead(status, {
+    ...SECURITY_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(wire.jsonBuf);
+}
+
 function createArenaServer(opts = {}) {
   const manager = new RoomManager(opts);
   const passcodeStore = createPasscodeStore(opts);
@@ -262,14 +282,14 @@ function createArenaServer(opts = {}) {
         if (req.method === 'GET' && sub === 'live-game') {
           const rNo = url.searchParams.get('round');
           const gNo = url.searchParams.get('game');
-          return sendJson(res, 200, manager.getLiveOrReplayPack(code, rNo, gNo), req);
+          return sendPrecompressedJson(res, 200, manager.getLiveOrReplayPackWire(code, rNo, gNo), req);
         }
 
         if (req.method === 'GET' && sub === 'replay') {
           const rNo = url.searchParams.get('round');
           const gNo = url.searchParams.get('game');
           if (url.searchParams.get('format') === 'packed') {
-            return sendJson(res, 200, manager.getLiveOrReplayPack(code, rNo, gNo), req);
+            return sendPrecompressedJson(res, 200, manager.getLiveOrReplayPackWire(code, rNo, gNo), req);
           }
           return sendJson(res, 200, manager.getGameReplay(code, rNo, gNo), req);
         }

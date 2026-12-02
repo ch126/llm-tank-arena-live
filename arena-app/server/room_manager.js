@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { Worker } = require('worker_threads');
 const { computeLineDiff } = require('./ai_sandbox');
 const {
@@ -72,6 +73,12 @@ function packGameForClient(header, gameResult) {
     wallSnapshots: gameResult.wallSnapshots || [],
     standings: gameResult.standings || [],
   };
+}
+
+function buildPackedWireCache(pack) {
+  const jsonBuf = Buffer.from(JSON.stringify(pack), 'utf8');
+  const gzBuf = jsonBuf.length >= 1024 ? zlib.gzipSync(jsonBuf, { level: 6 }) : null;
+  return { pack, jsonBuf, gzBuf };
 }
 
 function genCode() {
@@ -615,12 +622,12 @@ class RoomManager {
       return job;
     };
 
-    // Keep up to 2 parallel worker threads busy on the 2-vCPU ECS ahead of playback
+    // Start only game 1 immediately so a 2-vCPU host never contends during first-game generation
     startGameJob(1);
-    if (room.gamesPerRound >= 2) startGameJob(2);
 
     const roundGames = [];
     room.activeRound = { roundNo, weight: roundWeight, games: roundGames };
+    let nextJobTimer = null;
 
     try {
       for (let gameNo = 1; gameNo <= room.gamesPerRound; gameNo++) {
@@ -638,10 +645,6 @@ class RoomManager {
         const gameResult = await curJob.promise;
         room._waitingGameNo = 0;
         jobs.delete(gameNo);
-
-        // Immediately precompute the next upcoming slot so 2 games stay pipelined ahead
-        if (gameNo + 1 <= room.gamesPerRound) startGameJob(gameNo + 1);
-        if (gameNo + 2 <= room.gamesPerRound) startGameJob(gameNo + 2);
 
         const priorStandings = aggregateStandings(occupied, [...room.rounds, room.activeRound]);
         const priorScores = Object.fromEntries(priorStandings.map(s => [s.seatId, s.totalScore]));
@@ -669,15 +672,23 @@ class RoomManager {
           })),
         };
 
+        // Pre-pack & pre-gzip once BEFORE game_init so concurrent clients download zero-CPU Buffers
+        const packed = packGameForClient(gameHeader, gameResult);
+        const wireCache = buildPackedWireCache(packed);
+        const leadInMs = Number.isFinite(Number(room.config.playbackLeadInMs))
+          ? Math.max(0, Number(room.config.playbackLeadInMs))
+          : (room.config.interGameDelayMs >= 500 ? 500 : 0);
+
         const now = Date.now();
         room.liveState = {
           header: gameHeader,
           gameResult,
-          packedCache: null,
+          packedCache: packed,
+          wireCache,
           fps: 30,
           totalFrames: gameResult.frames.length,
           anchorFrame: 0,
-          anchorServerMs: now,
+          anchorServerMs: now + leadInMs,
           speed: Math.max(1, Number(room.playbackSpeed) || 1),
           frame: gameResult.frames[0] || null,
         };
@@ -698,10 +709,29 @@ class RoomManager {
           });
         }
 
+        // Stagger next single Worker slightly after game_init burst so HTTP downloads finish smoothly
+        if (gameNo + 1 <= room.gamesPerRound) {
+          if (nextJobTimer) {
+            clearTimeout(nextJobTimer);
+            nextJobTimer = null;
+          }
+          if (leadInMs > 0) {
+            nextJobTimer = setTimeout(() => {
+              nextJobTimer = null;
+              startGameJob(gameNo + 1);
+            }, leadInMs);
+            if (nextJobTimer.unref) nextJobTimer.unref();
+          } else {
+            startGameJob(gameNo + 1);
+          }
+        }
+
         await this._waitPlaybackSynced(room, gameResult);
 
         gameResult.players = gameHeader.players;
         gameResult.priorScores = priorScores;
+        gameResult._packedCache = packed;
+        gameResult._wireCache = wireCache;
         roundGames.push(gameResult);
 
         const liveStandings = aggregateStandings(occupied, [...room.rounds, room.activeRound]).map(s => ({
@@ -733,6 +763,10 @@ class RoomManager {
         }
       }
     } finally {
+      if (nextJobTimer) {
+        clearTimeout(nextJobTimer);
+        nextJobTimer = null;
+      }
       room.activeRound = null;
     }
 
@@ -907,7 +941,7 @@ class RoomManager {
     };
   }
 
-  getLiveOrReplayPack(code, roundNo, gameNo) {
+  getLiveOrReplayPackWire(code, roundNo, gameNo) {
     const room = this.getRoom(code);
     if (!room) throw new Error('房间不存在。');
     const rNo = Number(roundNo);
@@ -917,7 +951,10 @@ class RoomManager {
       if (!room.liveState.packedCache) {
         room.liveState.packedCache = packGameForClient(room.liveState.header, room.liveState.gameResult);
       }
-      return room.liveState.packedCache;
+      if (!room.liveState.wireCache) {
+        room.liveState.wireCache = buildPackedWireCache(room.liveState.packedCache);
+      }
+      return room.liveState.wireCache;
     }
 
     const r = room.rounds.find(x => x.roundNo === rNo);
@@ -927,7 +964,14 @@ class RoomManager {
     if (!g._packedCache) {
       g._packedCache = packGameForClient(this._buildReplayHeader(room, g), g);
     }
-    return g._packedCache;
+    if (!g._wireCache) {
+      g._wireCache = buildPackedWireCache(g._packedCache);
+    }
+    return g._wireCache;
+  }
+
+  getLiveOrReplayPack(code, roundNo, gameNo) {
+    return this.getLiveOrReplayPackWire(code, roundNo, gameNo).pack;
   }
 
   getGameReplay(code, roundNo, gameNo) {

@@ -580,6 +580,12 @@ async function run() {
     assert.strictEqual(spReplay.status, 200);
     assert.ok(spReplay.data.frames.length > 0 && spReplay.data.header.players.length === 2);
 
+    // Verify pre-compressed wire cache reuses identical Buffers across concurrent requests
+    const wire1 = s3.manager.getLiveOrReplayPackWire(roomA, 1, 1);
+    const wire2 = s3.manager.getLiveOrReplayPackWire(roomA, 1, 1);
+    assert.strictEqual(wire1.jsonBuf, wire2.jsonBuf, 'Repeated wire fetches must reuse identical jsonBuf');
+    assert.strictEqual(wire1.gzBuf, wire2.gzBuf, 'Repeated wire fetches must reuse identical gzBuf');
+
     // Verify gzipped packed_v1 live-game / replay endpoint compression & schema
     const gzCheck = await new Promise((resolve, reject) => {
       http.get(`${base3}/api/rooms/${roomA}/live-game?round=1&game=1`, { headers: { 'Accept-Encoding': 'gzip' } }, resp => {
@@ -877,13 +883,38 @@ async function run() {
   ]) {
     assert.ok(indexHtmlSrc.includes(attrText), `index.html missing Section 7(b) attribution: ${attrText}`);
   }
-  for (const id of ['btnExportLobbyRoundJson', 'btnExportLobbyRoundMd', 'btnExportFinalRoundJson', 'btnExportFinalRoundMd', 'resultsReplayPicker', 'btnToggleXRay', 'btnToggleBanner', 'btnSortTotal', 'btnSortGame', 'replayScrubber']) {
+  for (const id of [
+    'lobbyStandingsBox',
+    'lobbyRoundTabs',
+    'lobbyStandingsBody',
+    'resultsRoundBreakdownBox',
+    'resultsRoundTabs',
+    'resultsRoundBody',
+    'btnExportLobbyReplayHtml',
+    'btnExportFinalReplayHtml',
+    'btnExportReplayVideo',
+    'videoExportModal',
+    'btnCancelVideoExport',
+    'btnExportLobbyRoundJson',
+    'btnExportLobbyRoundMd',
+    'btnExportFinalRoundJson',
+    'btnExportFinalRoundMd',
+    'resultsReplayPicker',
+    'btnToggleXRay',
+    'btnToggleBanner',
+    'btnSortTotal',
+    'btnSortGame',
+    'replayScrubber',
+    'replay_exporter.js',
+  ]) {
     assert.ok(indexHtmlSrc.includes(id), `index.html missing ${id}`);
   }
   assert.ok(!indexHtmlSrc.includes('经典白底'), 'Classic theme button should be removed');
   const arenaCanvasSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'arena_canvas.js'), 'utf8');
+  const replayExporterSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'replay_exporter.js'), 'utf8');
   const appJsSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
   new vm.Script(arenaCanvasSrc, { filename: 'arena_canvas.js' });
+  new vm.Script(replayExporterSrc, { filename: 'replay_exporter.js' });
   new vm.Script(appJsSrc, { filename: 'app.js' });
   assert.ok(appJsSrc.includes('localPackCache') && appJsSrc.includes('arena_round_bundle_v1'));
   assert.ok(appJsSrc.includes('computeLiveStandings') && appJsSrc.includes('async function copyText'));
@@ -907,7 +938,10 @@ async function run() {
   rCtx.window.window = rCtx.window;
   vm.createContext(rCtx);
   vm.runInContext(arenaCanvasSrc, rCtx, { filename: 'arena_canvas.js' });
-  assert.ok(rCtx.window.ArenaRenderer && rCtx.window.ArenaAudio);
+  vm.runInContext(replayExporterSrc, rCtx, { filename: 'replay_exporter.js' });
+  assert.ok(rCtx.window.ArenaRenderer && rCtx.window.ArenaAudio && rCtx.window.ArenaReplayExporter);
+  assert.strictEqual(typeof rCtx.window.ArenaAudio.startCapture, 'function');
+  assert.strictEqual(typeof rCtx.window.ArenaAudio.stopCapture, 'function');
   assert.strictEqual(rCtx.window.ArenaRenderer.decodeManeuver(1 | 8 | 16), '前进+右转+开火');
   const fakeGrad = { addColorStop() {} };
   const fakeCanvasCtx = new Proxy(
@@ -952,7 +986,84 @@ async function run() {
   }
   rCtx.window.ArenaRenderer.pinXRayAtCanvas(testCanvas, testHeader, testFrame, 200, 200);
   rCtx.window.ArenaRenderer.setXRay(false);
-  console.log('   [OK] Pure Black-Gold Cyber renderer, X-Ray HUD, and copy fallback verified cleanly!');
+
+  // Verify fixed-size offscreen export canvas preservation & 1280x720 composite draw
+  const fixedCanvas = {
+    width: 740,
+    height: 656,
+    clientWidth: 100,
+    _fixedSize: true,
+    getContext: () => fakeCanvasCtx,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 740, height: 656 }),
+  };
+  rCtx.window.ArenaRenderer.render(fixedCanvas, testHeader, testFrame, 1 / 60);
+  assert.strictEqual(fixedCanvas.width, 740, '_fixedSize canvas width must remain 740');
+  assert.strictEqual(fixedCanvas.height, 656, '_fixedSize canvas height must remain 656');
+
+  const rankedSnap = rCtx.window.ArenaReplayExporter.computeLiveStandings(testHeader, testFrame, [], { 1: 10, 2: 5 }, 'total');
+  assert.strictEqual(rankedSnap.length, 2);
+  rCtx.window.ArenaReplayExporter.drawCompositeVideoFrame(fakeCanvasCtx, fixedCanvas, {
+    roomCode: 'TEST01',
+    header: testHeader,
+    durationSec: 12.5,
+    frame: testFrame,
+    ranked: rankedSnap,
+    feed: [{ t: 1.0, tStr: '1.0', css: 'feed-pickup', color: '#38bdf8', text: '🎁 T1 拾取【加特林】' }],
+    sortMode: 'total',
+    highlightText: 'T1 夺得【加特林】',
+    highlightColor: '#fbbf24',
+  });
+
+  // Verify standalone playable replay HTML export
+  const samplePack = {
+    format: 'packed_v1',
+    fps: 30,
+    header: { ...testHeader, durationSec: 1.5, maxGameSec: 120, roundWeight: 1.0, priorScores: { 1: 0, 2: 0 } },
+    seats: [1, 2],
+    weapons: ['Default', 'GatlingGun'],
+    frames: [[0, [[300, 200, 45, 1, 1, 10, 0, 1, 17, 1, 20], [500, 400, 180, 1, 0, 5, 0, 0, 4, 1, 40]], [], [], [], [], [], [], []]],
+    sfx: [[0.1, 'pickup', 300, 200, 1]],
+    killFeed: [],
+    events: [{ t: 0.1, type: 'pickup', seatId: 1, weapon: 'GatlingGun' }],
+    wallSnapshots: [],
+    standings: [
+      { seatId: 1, rank: 1, won: true, kills: 1, deaths: 0, suicides: 0, survivalSec: 1.5, score: 9.0 },
+      { seatId: 2, rank: 2, won: false, kills: 0, deaths: 1, suicides: 0, survivalSec: 1.2, score: 0.6 },
+    ],
+  };
+  const standaloneHtml = rCtx.window.ArenaReplayExporter.buildStandaloneReplayHtml({
+    roomMeta: { code: 'TEST01', exportedRound: 1, isFinal: false },
+    standings: [{ seatId: 1, overallRank: 1, nickname: 'A', tankName: 'T1', baseModel: 'Claude', version: 0, totalScore: 9.0, roundScores: { 1: 9.0 }, kills: 1, deaths: 0, suicides: 0, wins: 1, avgSurvivalSec: 1.5, avgSurvivalRatio: 1.0, avgMs: 1.2 }],
+    completedRounds: [{ roundNo: 1, weight: 1.0, games: [{ gameNo: 1, seed: 101, cols: 9, rows: 9, durationSec: 1.5, timedOut: false, winnerId: 1, standings: samplePack.standings }] }],
+    honors: [],
+    replays: [{ roundNo: 1, gameNo: 1, pack: samplePack }],
+    title: 'TEST01 Replay',
+    rendererSource: arenaCanvasSrc,
+    exporterSource: replayExporterSrc,
+  });
+  for (const pat of forbiddenPatterns) {
+    assert.ok(!pat.test(standaloneHtml), `Standalone replay HTML leaked forbidden pattern: ${pat}`);
+  }
+  for (const attrText of [
+    'Original Project: LLM Tank Arena',
+    'Original Author: ch126',
+    '20989472016',
+    'https://github.com/ch126/llm-tank-arena',
+    'arena_standalone_replay_v1',
+  ]) {
+    assert.ok(standaloneHtml.includes(attrText), `Standalone replay HTML missing required text: ${attrText}`);
+  }
+  const repScripts = [];
+  const repRe = /<script>([\s\S]*?)<\/script>/g;
+  let rm;
+  while ((rm = repRe.exec(standaloneHtml)) !== null) {
+    repScripts.push(rm[1]);
+  }
+  assert.strictEqual(repScripts.length, 3, 'Standalone replay HTML must have 3 inline scripts (renderer, exporter, controller)');
+  for (let i = 0; i < repScripts.length; i++) {
+    new vm.Script(repScripts[i], { filename: `standalone_replay_script_${i}.js` });
+  }
+  console.log('   [OK] Pure Black-Gold Cyber renderer, X-Ray HUD, standings dashboard, playable HTML & video exporter verified cleanly!');
 }
 
 run().catch(err => {

@@ -20,6 +20,11 @@
     currentDocMarkdown: '',
     sortMode: 'total',     // 'total' | 'game'
     bannerEnabled: true,
+    lobbyStandingsTab: 'total',
+    resultsRoundTab: null,
+    lastKnownCompletedRound: 0,
+    assetSourceCache: null,
+    activeVideoExport: null,
     localPackCache: new Map(),    // `${roundNo}:${gameNo}` -> packed_v1 JSON cached from live playback
     localSummaryCache: new Map(), // `${roundNo}:${gameNo}` -> game_end summary
   };
@@ -132,6 +137,7 @@
   }
 
   function resetToEntryView(message) {
+    cancelActiveVideoExport();
     stopPlayerLoop();
     clearInterval(state.replayTimer);
     clearInterval(state.timerInterval);
@@ -147,6 +153,9 @@
     state.feedEvents = [];
     state.replayMode = false;
     state.latestDiagnostic = null;
+    state.lobbyStandingsTab = 'total';
+    state.resultsRoundTab = null;
+    state.lastKnownCompletedRound = 0;
     state.localPackCache.clear();
     state.localSummaryCache.clear();
     state.ws = null;
@@ -275,6 +284,7 @@
         banner.textContent = `正在隔离沙盒推演第 ${msg.gameNo}/${msg.totalGames} 局 · 已模拟 ${msg.simSec}s / ${msg.maxGameSec}s...`;
         banner.classList.remove('hidden');
       } else if (msg.type === 'game_init') {
+        cancelActiveVideoExport();
         state.replayMode = false;
         state.liveHeader = msg.data;
         state.liveFrame = null;
@@ -288,7 +298,6 @@
         initTelemetryDom(state.liveHeader);
         renderKillFeed();
         window.ArenaRenderer?.resetEffects(state.liveHeader);
-        window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, null);
         if (msg.sync) {
           startSyncedGamePlayer(msg.data, msg.sync);
         }
@@ -438,6 +447,8 @@
     $('lobbyCounts').textContent = `已入座 ${room.occupiedCount}/${room.seatCapacity} 人 · 观战 ${room.spectatorCount} 人`;
 
     // Seats grid
+    const standingMap = new Map((room.standings || []).map(st => [st.seatId, st]));
+    const hasCompletedRounds = Boolean(room.completedRounds?.length);
     const grid = $('seatsGrid');
     grid.innerHTML = '';
     for (const s of room.seats) {
@@ -456,10 +467,14 @@
           ? `<span class="badge ok">赛后公开源码</span>`
           : `<span class="badge lock">赛后源码保密</span>`;
         const readyBadge = s.ready ? `<span class="badge ok">已准备</span>` : `<span class="badge">未准备</span>`;
+        const stRow = hasCompletedRounds ? standingMap.get(s.seatId) : null;
+        const rankPill = stRow
+          ? `<span class="badge seat-rank-pill">#${stRow.overallRank} · ${stRow.totalScore}分</span>`
+          : '';
         card.innerHTML = `
           <div class="seat-top">
             <span class="seat-num">#${s.seatId} ${s.nickname}${s.isHost ? ' (房主)' : ''}${isMe ? ' (我)' : ''}</span>
-            ${readyBadge}
+            <span style="display:inline-flex;gap:5px;align-items:center">${rankPill}${readyBadge}</span>
           </div>
           <div style="font-weight:800;font-size:15px">${escapeHtml(s.tankName)}</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -497,17 +512,43 @@
         : `确认准备出战第 ${room.currentRound} 轮`;
     }
 
-    // Completed rounds: per-round zero-traffic export + cached-only local replay picker
+    // Completed rounds: standings dashboard (current + prior rounds) & per-round export/replay
     if (room.completedRounds?.length) {
-      $('prevRoundReplayBox').classList.remove('hidden');
       const lastR = room.completedRounds[room.completedRounds.length - 1].roundNo;
+      if (lastR !== state.lastKnownCompletedRound) {
+        state.lastKnownCompletedRound = lastR;
+        state.lobbyStandingsTab = 'total';
+      }
+      $('lobbyStandingsBox')?.classList.remove('hidden');
+      if ($('lobbyStandingsTitle')) {
+        $('lobbyStandingsTitle').textContent = lastR > 1
+          ? `战绩总览 · 已完赛第 1–${lastR} 轮（本轮第 ${lastR} 轮）`
+          : `战绩总览 · 已完赛第 1 轮`;
+      }
+      renderRoundStandingsPanel({
+        tabsEl: $('lobbyRoundTabs'),
+        bodyEl: $('lobbyStandingsBody'),
+        room,
+        includeTotalTab: true,
+        activeTab: state.lobbyStandingsTab,
+        onSelectTab: tab => {
+          state.lobbyStandingsTab = tab;
+          renderLobby(state.room);
+        },
+      });
+
+      $('prevRoundReplayBox').classList.remove('hidden');
       const cacheInfo = getRoundCacheInfo(room, lastR);
       $('lobbyExportTitle').textContent = `第 ${lastR} 轮比赛数据导出与本地回放（100% 零流量）`;
       $('lobbyRoundCacheStatus').textContent = `本轮已缓存 ${cacheInfo.cachedGames.length}/${cacheInfo.totalGames} 局录像`;
-      $('btnExportLobbyRoundJson').textContent = `📦 一键导出第 ${lastR} 轮完整数据 (.json)`;
-      $('btnExportLobbyRoundMd').textContent = `📄 导出第 ${lastR} 轮可读战报 (.md)`;
+      if ($('btnExportLobbyReplayHtml')) {
+        $('btnExportLobbyReplayHtml').textContent = `🎬 一键下载第 ${lastR} 轮可播放回放 (.html)`;
+      }
+      $('btnExportLobbyRoundJson').textContent = `📦 导出第 ${lastR} 轮原始帧数据 (.json)`;
+      $('btnExportLobbyRoundMd').textContent = `📄 导出第 ${lastR} 轮文字战报 (.md)`;
       renderReplayPickerInto($('replayPicker'), room);
     } else {
+      $('lobbyStandingsBox')?.classList.add('hidden');
       $('prevRoundReplayBox').classList.add('hidden');
     }
   }
@@ -526,6 +567,7 @@
       b.classList.toggle('active', Number(b.dataset.speed) === (state.replayMode ? player.speed : (state.room?.playbackSpeed || 1)));
     });
     $('btnSkipGame').classList.toggle('hidden', state.replayMode || !isHost);
+    $('btnExportReplayVideo')?.classList.toggle('hidden', !state.replayMode);
     $('replayScrubBar')?.classList.toggle('hidden', !state.replayMode);
     const exitBtn = $('btnExitReplay');
     exitBtn.classList.toggle('hidden', !state.replayMode);
@@ -1332,6 +1374,380 @@
     toast(`已零流量导出第 ${roundNo} 轮战报 (${fname})`);
   }
 
+  function computeSingleRoundStandings(room, roundObj) {
+    const seats = (room?.seats || []).filter(s => s.occupied);
+    const prevScoreMap = new Map();
+    if (roundObj.roundNo > 1) {
+      for (const s of room.standings || []) {
+        prevScoreMap.set(s.seatId, Number(s.roundScores?.[roundObj.roundNo - 1] ?? 0));
+      }
+    }
+    const overallMap = new Map((room.standings || []).map(s => [s.seatId, s]));
+    const map = new Map();
+    for (const s of seats) {
+      const ov = overallMap.get(s.seatId);
+      map.set(s.seatId, {
+        seatId: s.seatId,
+        nickname: s.nickname || ov?.nickname || `席位 ${s.seatId}`,
+        tankName: s.tankName || ov?.tankName || `Tank-${s.seatId}`,
+        baseModel: s.baseModel || ov?.baseModel || '-',
+        version: ov?.version ?? Math.min(s.currentVersion || 0, roundObj.roundNo - 1),
+        score: 0,
+        kills: 0,
+        deaths: 0,
+        suicides: 0,
+        wins: 0,
+        totalSurv: 0,
+        totalDur: 0,
+        gamesPlayed: 0,
+      });
+    }
+    for (const g of roundObj.games || []) {
+      for (const p of g.standings || []) {
+        let entry = map.get(p.seatId);
+        if (!entry) {
+          const ov = overallMap.get(p.seatId);
+          entry = {
+            seatId: p.seatId,
+            nickname: ov?.nickname || `#${p.seatId}`,
+            tankName: ov?.tankName || `Tank-${p.seatId}`,
+            baseModel: ov?.baseModel || '-',
+            version: ov?.version ?? 0,
+            score: 0,
+            kills: 0,
+            deaths: 0,
+            suicides: 0,
+            wins: 0,
+            totalSurv: 0,
+            totalDur: 0,
+            gamesPlayed: 0,
+          };
+          map.set(p.seatId, entry);
+        }
+        entry.score += p.score || 0;
+        entry.kills += p.kills || 0;
+        entry.deaths += p.deaths || 0;
+        entry.suicides += p.suicides || 0;
+        if (p.won) entry.wins += 1;
+        entry.totalSurv += p.survivalSec || 0;
+        entry.totalDur += g.durationSec || 0;
+        entry.gamesPlayed += 1;
+      }
+    }
+    const rows = [...map.values()].map(r => {
+      const score = Number(r.score.toFixed(2));
+      const delta = roundObj.roundNo > 1 && prevScoreMap.has(r.seatId)
+        ? Number((score - prevScoreMap.get(r.seatId)).toFixed(2))
+        : null;
+      return {
+        ...r,
+        score,
+        delta,
+        avgSurvivalSec: r.gamesPlayed ? Number((r.totalSurv / r.gamesPlayed).toFixed(2)) : 0,
+        avgSurvivalRatio: r.totalDur ? Math.round((r.totalSurv / r.totalDur) * 100) : 0,
+      };
+    });
+    rows.sort((a, b) => {
+      if (Math.abs(b.score - a.score) > 0.001) return b.score - a.score;
+      if (b.kills !== a.kills) return b.kills - a.kills;
+      if (a.deaths !== b.deaths) return a.deaths - b.deaths;
+      return b.avgSurvivalRatio - a.avgSurvivalRatio;
+    });
+    rows.forEach((r, i) => { r.roundRank = i + 1; });
+    return rows;
+  }
+
+  function formatDeltaBadge(delta) {
+    if (delta == null) return '';
+    if (delta > 0.01) return `<span class="delta-up">▲+${delta}</span>`;
+    if (delta < -0.01) return `<span class="delta-down">▼${delta}</span>`;
+    return `<span class="delta-flat">±0</span>`;
+  }
+
+  function renderRoundStandingsPanel({ tabsEl, bodyEl, room, includeTotalTab, activeTab, onSelectTab }) {
+    if (!tabsEl || !bodyEl || !room) return;
+    const rounds = room.completedRounds || [];
+    if (!rounds.length) {
+      tabsEl.innerHTML = '';
+      bodyEl.innerHTML = '';
+      return;
+    }
+    const lastR = rounds[rounds.length - 1].roundNo;
+    let curTab = activeTab;
+    if (curTab !== 'total' && !rounds.some(r => r.roundNo === curTab)) {
+      curTab = includeTotalTab ? 'total' : lastR;
+    }
+
+    tabsEl.innerHTML = '';
+    const addTab = (val, label) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `round-tab-btn${curTab === val ? ' active' : ''}`;
+      btn.textContent = label;
+      btn.onclick = () => onSelectTab(val);
+      tabsEl.appendChild(btn);
+    };
+    if (includeTotalTab) {
+      addTab('total', lastR > 1 ? `累计总榜 (R1–R${lastR})` : '累计总榜 (R1)');
+    }
+    for (let i = rounds.length - 1; i >= 0; i--) {
+      const rn = rounds[i].roundNo;
+      addTab(rn, rn === lastR ? `第 ${rn} 轮（本轮）` : `第 ${rn} 轮`);
+    }
+
+    if (curTab === 'total') {
+      const rCols = rounds.map(r => `<th>R${r.roundNo}${r.roundNo === lastR ? ' (本轮)' : ''}</th>`).join('');
+      const rowsHtml = (room.standings || []).map(row => {
+        const roundCells = rounds.map(r => {
+          const val = Number(row.roundScores?.[r.roundNo] ?? 0);
+          let deltaHtml = '';
+          if (r.roundNo === lastR && r.roundNo >= 2) {
+            const prev = Number(row.roundScores?.[r.roundNo - 1] ?? 0);
+            deltaHtml = formatDeltaBadge(Number((val - prev).toFixed(2)));
+          }
+          return `<td>${r.roundNo === lastR ? `<strong>${val}</strong>` : val}${deltaHtml}</td>`;
+        }).join('');
+        return `
+          <tr>
+            <td><strong>#${row.overallRank}</strong></td>
+            <td>${escapeHtml(row.nickname)}</td>
+            <td><strong>${escapeHtml(row.tankName)}</strong></td>
+            <td>${escapeHtml(row.baseModel)}</td>
+            <td>v${row.version}</td>
+            <td><strong style="color:#fbbf24">${row.totalScore}</strong></td>
+            ${roundCells}
+            <td>${row.kills} / ${row.deaths} / ${row.suicides}</td>
+            <td>${row.avgSurvivalSec}s (${Math.round(row.avgSurvivalRatio * 100)}%)</td>
+            <td>${row.wins}</td>
+            <td>${row.avgMs} ms</td>
+          </tr>
+        `;
+      }).join('');
+      bodyEl.innerHTML = `
+        <div class="table-wrap">
+          <table class="score-table">
+            <thead>
+              <tr>
+                <th>排名</th><th>共创者</th><th>坦克名</th><th>基座模型</th><th>版本</th><th>总积分</th>
+                ${rCols}
+                <th>击败 / 死亡 / 自杀</th><th>平均存活 / 占比</th><th>吃鸡</th><th>平均耗时</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      `;
+      return;
+    }
+
+    const rObj = rounds.find(r => r.roundNo === curTab);
+    if (!rObj) return;
+    const roundRows = computeSingleRoundStandings(room, rObj);
+    const deltaCol = rObj.roundNo > 1 ? `<th>较上轮 R${rObj.roundNo - 1}</th>` : '';
+    const rRowsHtml = roundRows.map(r => `
+      <tr>
+        <td><strong>#${r.roundRank}</strong></td>
+        <td>${escapeHtml(r.nickname)}</td>
+        <td><strong>${escapeHtml(r.tankName)}</strong></td>
+        <td>${escapeHtml(r.baseModel)}</td>
+        <td><strong style="color:#fbbf24">${r.score}</strong></td>
+        ${rObj.roundNo > 1 ? `<td>${formatDeltaBadge(r.delta) || '<span class="muted">-</span>'}</td>` : ''}
+        <td>${r.kills} / ${r.deaths} / ${r.suicides}</td>
+        <td>${r.avgSurvivalSec}s (${r.avgSurvivalRatio}%)</td>
+        <td>${r.wins}</td>
+      </tr>
+    `).join('');
+
+    const seats = (room.seats || []).filter(s => s.occupied);
+    const pName = sid => {
+      const f = seats.find(s => s.seatId === sid);
+      return f ? f.tankName : `#${sid}`;
+    };
+    const gamesHtml = (rObj.games || []).map(g => {
+      const cached = state.localPackCache.has(`${rObj.roundNo}:${g.gameNo}`);
+      const winTxt = g.timedOut ? '超时平局' : g.winnerId ? escapeHtml(pName(g.winnerId)) : '同归于尽平局';
+      const detailTxt = (g.standings || [])
+        .slice()
+        .sort((a, b) => b.score - a.score)
+        .map(s => `${escapeHtml(pName(s.seatId))}:${s.score}`)
+        .join(' · ');
+      const opHtml = cached
+        ? `<span class="replay-item-pair"><button type="button" class="btn-xs inline-play-btn" data-r="${rObj.roundNo}" data-g="${g.gameNo}">▶ 回放</button><button type="button" class="btn-xs inline-video-btn" data-r="${rObj.roundNo}" data-g="${g.gameNo}" title="录制下载本局高清视频">🎥 视频</button></span>`
+        : '<span class="muted small">未缓存（0流量不补拉）</span>';
+      return `
+        <tr>
+          <td><strong>R${rObj.roundNo}-G${g.gameNo}</strong></td>
+          <td>#${g.seed}</td>
+          <td>${g.cols}×${g.rows}</td>
+          <td>${g.durationSec}s</td>
+          <td>${winTxt}</td>
+          <td class="muted small">${detailTxt}</td>
+          <td>${opHtml}</td>
+        </tr>
+      `;
+    }).join('');
+
+    bodyEl.innerHTML = `
+      <div class="table-wrap">
+        <table class="score-table">
+          <thead>
+            <tr>
+              <th>本轮名次</th><th>共创者</th><th>坦克名</th><th>基座模型</th><th>本轮积分</th>${deltaCol}
+              <th>击败 / 死亡 / 自杀</th><th>平均存活 / 占比</th><th>本轮吃鸡</th>
+            </tr>
+          </thead>
+          <tbody>${rRowsHtml}</tbody>
+        </table>
+      </div>
+      <div class="round-subhead">第 ${rObj.roundNo} 轮逐局赛果明细（倍率 ${rObj.weight}× · 共 ${(rObj.games || []).length} 局）</div>
+      <div class="table-wrap">
+        <table class="game-mini-table">
+          <thead>
+            <tr><th>局号</th><th>Seed</th><th>地图</th><th>时长</th><th>胜者</th><th>本局得分明细</th><th>本地回放 / 视频</th></tr>
+          </thead>
+          <tbody>${gamesHtml}</tbody>
+        </table>
+      </div>
+    `;
+
+    bodyEl.querySelectorAll('.inline-play-btn').forEach(b => {
+      b.onclick = () => startReplay(Number(b.dataset.r), Number(b.dataset.g));
+    });
+    bodyEl.querySelectorAll('.inline-video-btn').forEach(b => {
+      b.onclick = () => {
+        const pack = state.localPackCache.get(`${b.dataset.r}:${b.dataset.g}`);
+        startGameVideoExport(pack);
+      };
+    });
+  }
+
+  async function loadLocalAssetSources() {
+    if (state.assetSourceCache) return state.assetSourceCache;
+    const [rRes, eRes] = await Promise.all([
+      fetch('/arena_canvas.js'),
+      fetch('/replay_exporter.js'),
+    ]);
+    if (!rRes.ok || !eRes.ok) {
+      throw new Error('加载离线打包脚本资源失败');
+    }
+    const [rendererSource, exporterSource] = await Promise.all([rRes.text(), eRes.text()]);
+    state.assetSourceCache = { rendererSource, exporterSource };
+    return state.assetSourceCache;
+  }
+
+  async function exportStandaloneReplayHtml(roundNo, isFinal) {
+    const room = state.room;
+    if (!room) return;
+    const exporter = window.ArenaReplayExporter;
+    if (!exporter?.buildStandaloneReplayHtml) {
+      toast('离线回放打包模块未加载', true);
+      return;
+    }
+    const targetRounds = isFinal
+      ? (room.completedRounds || [])
+      : (room.completedRounds || []).filter(r => r.roundNo === roundNo);
+    const replays = [];
+    let totalGames = 0;
+    for (const r of targetRounds) {
+      for (const g of r.games || []) {
+        totalGames += 1;
+        const pack = state.localPackCache.get(`${r.roundNo}:${g.gameNo}`);
+        if (pack) replays.push({ roundNo: r.roundNo, gameNo: g.gameNo, pack });
+      }
+    }
+    if (!replays.length) {
+      toast('本机暂无可播放的已缓存局录像（仅对本机实时观战过并缓存的局生成离线回放，不向服务器补拉）', true);
+      return;
+    }
+    try {
+      const { rendererSource, exporterSource } = await loadLocalAssetSources();
+      const html = exporter.buildStandaloneReplayHtml({
+        roomMeta: { code: room.code, config: room.config, exportedRound: roundNo, isFinal: !!isFinal },
+        standings: room.standings || [],
+        completedRounds: room.completedRounds || [],
+        honors: isFinal ? (room.honors || []) : [],
+        replays,
+        title: isFinal
+          ? `房间 ${room.code} · 全 ${targetRounds.length} 轮完整离线回放 (${replays.length}/${totalGames} 局)`
+          : `房间 ${room.code} · 第 ${roundNo} 轮离线可播放回放 (${replays.length}/${totalGames} 局)`,
+        rendererSource,
+        exporterSource,
+      });
+      const fname = `arena_${room.code}_R${roundNo}${isFinal ? '_all_replay' : '_replay'}.html`;
+      triggerLocalDownload(fname, html, 'text/html;charset=utf-8');
+      toast(`已零流量下载可播放回放 ${fname}（含 ${replays.length}/${totalGames} 局，双击即可播放）`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  function cancelActiveVideoExport() {
+    if (state.activeVideoExport) {
+      try { state.activeVideoExport.cancel(); } catch (_) {}
+      state.activeVideoExport = null;
+    }
+    $('videoExportModal')?.classList.add('hidden');
+  }
+
+  function startGameVideoExport(pack) {
+    if (!pack || !pack.header || !pack.frames?.length) {
+      toast('本局未在本机缓存或暂无可录制帧（仅可录制本机已缓存录像）', true);
+      return;
+    }
+    const exporter = window.ArenaReplayExporter;
+    if (!exporter?.exportGameVideo) {
+      toast('视频录制模块未加载', true);
+      return;
+    }
+    if (state.activeVideoExport) {
+      toast('已有正在进行中的视频录制任务', true);
+      return;
+    }
+    if (state.replayMode && player.active) {
+      player.paused = true;
+      stopPlayerLoop();
+      const btnPP = $('btnReplayPlayPause');
+      if (btnPP) btnPP.textContent = '▶ 继续';
+    }
+
+    const modal = $('videoExportModal');
+    const barFill = $('videoExportBarFill');
+    const statusEl = $('videoExportStatus');
+    if (barFill) barFill.style.width = '0%';
+    if (statusEl) statusEl.textContent = `正在初始化第 ${pack.header.roundNo} 轮第 ${pack.header.gameNo} 局视频编码器...`;
+    modal?.classList.remove('hidden');
+
+    const baseScoreMap = Object.fromEntries((state.room?.standings || []).map(s => [s.seatId, s.totalScore]));
+    const job = exporter.exportGameVideo(pack, {
+      roomCode: state.room?.code || '',
+      baseScoreMap,
+      sortMode: state.sortMode,
+      xray: window.ArenaRenderer?.getXRay?.() || false,
+      onProgress: p => {
+        if (barFill) barFill.style.width = `${p.pct}%`;
+        if (statusEl) {
+          statusEl.textContent = `正在本地录制 ${(p.ext || 'video').toUpperCase()} · ${p.curSec.toFixed(1)}s / ${p.totalSec.toFixed(1)}s (${p.pct}%)`;
+        }
+      },
+    });
+    state.activeVideoExport = job;
+    job.promise
+      .then(res => {
+        state.activeVideoExport = null;
+        modal?.classList.add('hidden');
+        toast(`视频导出完成：${res.filename}（${(res.bytes / (1024 * 1024)).toFixed(2)} MB）`);
+      })
+      .catch(err => {
+        state.activeVideoExport = null;
+        modal?.classList.add('hidden');
+        if (err?.message !== '已取消视频录制') {
+          toast(err.message || '视频录制失败', true);
+        } else {
+          toast('已取消视频录制');
+        }
+      });
+  }
+
   function renderReplayPickerInto(containerEl, room) {
     if (!containerEl) return;
     containerEl.innerHTML = '';
@@ -1343,18 +1759,34 @@
       lbl.textContent = `第 ${r.roundNo} 轮`;
       grp.appendChild(lbl);
       for (const g of r.games) {
-        const cached = state.localPackCache.has(`${r.roundNo}:${g.gameNo}`);
-        const b = document.createElement('button');
-        b.className = cached ? 'btn-xs' : 'btn-xs uncached';
-        b.disabled = !cached;
-        b.textContent = cached
-          ? `回放 R${r.roundNo}-G${g.gameNo} (${g.durationSec}s)`
-          : `R${r.roundNo}-G${g.gameNo} (未缓存)`;
-        b.title = cached ? '从本地缓存 60fps 回放（0 流量）' : '未在本机缓存，按零流量规则不向服务器补拉';
+        const pack = state.localPackCache.get(`${r.roundNo}:${g.gameNo}`);
+        const cached = Boolean(pack);
         if (cached) {
+          const pair = document.createElement('span');
+          pair.className = 'replay-item-pair';
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'btn-xs';
+          b.textContent = `▶ R${r.roundNo}-G${g.gameNo} (${g.durationSec}s)`;
+          b.title = '从本地缓存 60fps 回放（0 流量）';
           b.onclick = () => startReplay(r.roundNo, g.gameNo);
+          const v = document.createElement('button');
+          v.type = 'button';
+          v.className = 'btn-xs';
+          v.textContent = '🎥';
+          v.title = `在本地浏览器录制 R${r.roundNo}-G${g.gameNo} 高清视频并下载（0 流量）`;
+          v.onclick = () => startGameVideoExport(pack);
+          pair.append(b, v);
+          grp.appendChild(pair);
+        } else {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'btn-xs uncached';
+          b.disabled = true;
+          b.textContent = `R${r.roundNo}-G${g.gameNo} (未缓存)`;
+          b.title = '未在本机缓存，按零流量规则不向服务器补拉';
+          grp.appendChild(b);
         }
-        grp.appendChild(b);
       }
       containerEl.appendChild(grp);
     }
@@ -1451,10 +1883,35 @@
     const finalR = room.completedRounds?.length
       ? room.completedRounds[room.completedRounds.length - 1].roundNo
       : (room.maxRounds || 4);
+
+    if (room.completedRounds?.length) {
+      if (!state.resultsRoundTab || !room.completedRounds.some(r => r.roundNo === state.resultsRoundTab)) {
+        state.resultsRoundTab = finalR;
+      }
+      $('resultsRoundBreakdownBox')?.classList.remove('hidden');
+      renderRoundStandingsPanel({
+        tabsEl: $('resultsRoundTabs'),
+        bodyEl: $('resultsRoundBody'),
+        room,
+        includeTotalTab: false,
+        activeTab: state.resultsRoundTab,
+        onSelectTab: tab => {
+          state.resultsRoundTab = tab;
+          renderResults(state.room);
+        },
+      });
+    } else {
+      $('resultsRoundBreakdownBox')?.classList.add('hidden');
+    }
+
     const cacheInfo = getRoundCacheInfo(room, finalR);
     $('resultsExportTitle').textContent = `终局数据导出（第 ${finalR} 轮完整数据 + 四轮总榜）与本地回放（100% 零流量）`;
     $('resultsRoundCacheStatus').textContent = `第 ${finalR} 轮已缓存 ${cacheInfo.cachedGames.length}/${cacheInfo.totalGames} 局录像`;
-    $('btnExportFinalRoundJson').textContent = `📦 一键导出第 ${finalR} 轮完整数据与总榜 (.json)`;
+    if ($('btnExportFinalReplayHtml')) {
+      const roundCnt = room.completedRounds?.length || finalR;
+      $('btnExportFinalReplayHtml').textContent = `🎬 一键下载全 ${roundCnt} 轮可播放回放 (.html)`;
+    }
+    $('btnExportFinalRoundJson').textContent = `📦 导出第 ${finalR} 轮完整数据与总榜 (.json)`;
     renderReplayPickerInto($('resultsReplayPicker'), room);
   }
 
@@ -1856,6 +2313,11 @@
     onRoomState(state.room);
   };
 
+  $('btnExportLobbyReplayHtml').onclick = () => {
+    const rounds = state.room?.completedRounds || [];
+    if (!rounds.length) return;
+    exportStandaloneReplayHtml(rounds[rounds.length - 1].roundNo, false);
+  };
   $('btnExportLobbyRoundJson').onclick = () => {
     const rounds = state.room?.completedRounds || [];
     if (!rounds.length) return;
@@ -1865,6 +2327,11 @@
     const rounds = state.room?.completedRounds || [];
     if (!rounds.length) return;
     exportRoundReportMd(rounds[rounds.length - 1].roundNo, false);
+  };
+  $('btnExportFinalReplayHtml').onclick = () => {
+    const rounds = state.room?.completedRounds || [];
+    const finalR = rounds.length ? rounds[rounds.length - 1].roundNo : (state.room?.maxRounds || 4);
+    exportStandaloneReplayHtml(finalR, true);
   };
   $('btnExportFinalRoundJson').onclick = () => {
     const rounds = state.room?.completedRounds || [];
@@ -1876,6 +2343,11 @@
     const finalR = rounds.length ? rounds[rounds.length - 1].roundNo : (state.room?.maxRounds || 4);
     exportRoundReportMd(finalR, true);
   };
+  $('btnExportReplayVideo').onclick = () => {
+    if (!state.replayMode || !player.pack) return;
+    startGameVideoExport(player.pack);
+  };
+  $('btnCancelVideoExport').onclick = () => cancelActiveVideoExport();
 
   $('btnLoadAudit').onclick = async () => {
     try {

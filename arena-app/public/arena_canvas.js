@@ -71,7 +71,10 @@
     let ctx = null;
     let noiseBuf = null;
     let muted = false;
+    let captureDest = null;
+    let muteSpeakers = false;
     const lastPlayedAt = new Map();
+    const captureLastPlayedAt = new Map();
 
     try {
       muted = localStorage.getItem('arena_muted') === '1';
@@ -104,19 +107,54 @@
       window.addEventListener('keydown', unlock, { passive: true });
     }
 
-    function play(kind) {
-      if (muted || !SFX[kind]) return;
+    function startCapture() {
+      const c = ensureCtx();
+      if (!c || typeof c.createMediaStreamDestination !== 'function') return null;
+      if (c.state === 'suspended') {
+        c.resume().catch(() => {});
+      }
+      try {
+        captureDest = c.createMediaStreamDestination();
+        muteSpeakers = true;
+        captureLastPlayedAt.clear();
+        return { stream: captureDest.stream };
+      } catch (_) {
+        captureDest = null;
+        muteSpeakers = false;
+        return null;
+      }
+    }
+
+    function stopCapture() {
+      captureDest = null;
+      muteSpeakers = false;
+      captureLastPlayedAt.clear();
+    }
+
+    function play(kind, opts = {}) {
+      if (!SFX[kind]) return;
+      const captureOnly = !!(opts && opts.captureOnly);
+      if (captureOnly) {
+        if (!captureDest) return;
+      } else if (muted || muteSpeakers) {
+        return;
+      }
+
       const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const cool = COOLDOWN_MS[kind] || 40;
-      if (nowPerf - (lastPlayedAt.get(kind) || 0) < cool) return;
-      lastPlayedAt.set(kind, nowPerf);
+      const cooldownMap = captureOnly ? captureLastPlayedAt : lastPlayedAt;
+      if (nowPerf - (cooldownMap.get(kind) || 0) < cool) return;
+      cooldownMap.set(kind, nowPerf);
 
       const c = ensureCtx();
       if (!c) return;
       if (c.state === 'suspended') {
         c.resume().catch(() => {});
-        return;
+        if (!captureOnly) return;
       }
+
+      const destNode = captureOnly ? captureDest : c.destination;
+      if (!destNode) return;
 
       const now = c.currentTime;
       for (const [wave, f0, f1, dur, vol, delay = 0] of SFX[kind]) {
@@ -124,7 +162,7 @@
         const gain = c.createGain();
         gain.gain.setValueAtTime(vol, t0);
         gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-        gain.connect(c.destination);
+        gain.connect(destNode);
         let src;
         if (wave === 'noise') {
           src = c.createBufferSource();
@@ -155,7 +193,7 @@
 
     function isMuted() { return muted; }
 
-    return { unlock, play, setMuted, isMuted };
+    return { unlock, play, setMuted, isMuted, startCapture, stopCapture };
   })();
 
   // ────────────────────────── Visual Effects & X-Ray State ──────────────────────────
@@ -294,6 +332,7 @@
   }
 
   function ensureHiDpiCanvas(canvas, bw, bh) {
+    if (canvas && (canvas._fixedSize || canvas.dataset?.fixedSize === '1')) return;
     const aspect = bw / Math.max(1, bh);
     const cssW = canvas.clientWidth > 100 ? canvas.clientWidth : 900;
     const dpr = Math.min(2, (typeof window !== 'undefined' && window.devicePixelRatio) || 1);

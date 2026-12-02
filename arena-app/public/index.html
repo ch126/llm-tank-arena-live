@@ -115,6 +115,14 @@
         </div>
       </div>
 
+      <div id="lobbyStandingsBox" class="card hidden" style="margin-bottom:16px">
+        <div class="section-head">
+          <h3 id="lobbyStandingsTitle">战绩总览 · 已完赛第 1 轮</h3>
+          <div id="lobbyRoundTabs" class="round-tabs"></div>
+        </div>
+        <div id="lobbyStandingsBody"></div>
+      </div>
+
       <div class="lobby-grid">
         <div class="seats-col">
           <div class="section-head">
@@ -129,12 +137,13 @@
               <span id="lobbyRoundCacheStatus" class="badge">已缓存 0/10 局录像</span>
             </div>
             <div class="archive-actions">
-              <button id="btnExportLobbyRoundJson" class="btn-accent btn-sm">📦 一键导出第 1 轮完整数据 (.json)</button>
-              <button id="btnExportLobbyRoundMd" class="btn-xs">📄 导出第 1 轮可读战报 (.md)</button>
+              <button id="btnExportLobbyReplayHtml" class="btn-primary btn-sm">🎬 一键下载第 1 轮可播放回放 (.html)</button>
+              <button id="btnExportLobbyRoundJson" class="btn-accent btn-sm">📦 导出第 1 轮原始帧数据 (.json)</button>
+              <button id="btnExportLobbyRoundMd" class="btn-xs">📄 导出第 1 轮文字战报 (.md)</button>
             </div>
-            <p class="muted small archive-note">导出内容包含：本轮积分榜、每局胜负与击杀时间线，以及浏览器观赛期间已缓存的本轮逐帧录像（packed_v1）。纯本地打包 0 额外流量，绝不向服务器补拉，且不含任何源码。</p>
+            <p class="muted small archive-note"><code>.html</code> 双击即可离线 60fps 观看本轮全部已缓存局（且内置单局 <code>.mp4/.webm</code> 视频录制）；<code>.json</code> 为结构化帧数据（供程序/AI 分析）；下方也可直接录制任意单局视频，均 0 额外流量且不含源码。</p>
             <div class="section-head" style="margin-top:12px">
-              <h4 style="margin:0;font-size:13px;color:#cbd5e1">已完赛轮次本地录像回放（仅播放本机已缓存局 · 0 流量）</h4>
+              <h4 style="margin:0;font-size:13px;color:#cbd5e1">已完赛轮次本地录像回放与单局视频录制（仅限本机已缓存局 · 0 流量）</h4>
             </div>
             <div id="replayPicker" class="replay-groups"></div>
           </div>
@@ -217,6 +226,7 @@
           <button class="btn-xs speed-btn active" data-speed="1">1×</button>
           <button class="btn-xs speed-btn" data-speed="2">2×</button>
           <button class="btn-xs speed-btn" data-speed="4">4×</button>
+          <button type="button" id="btnExportReplayVideo" class="btn-accent btn-xs hidden" title="在本地浏览器直接录制 1280×720 带实时排行与音效的视频文件（0 服务器流量）">🎥 导出本局视频</button>
           <button id="btnSkipGame" class="btn-xs danger hidden">跳至本局结算</button>
           <button id="btnExitReplay" class="btn-xs hidden">返回迭代大厅</button>
         </div>
@@ -282,16 +292,25 @@
         </div>
       </div>
 
+      <div id="resultsRoundBreakdownBox" class="card hidden" style="margin-top:16px">
+        <div class="section-head">
+          <h3>各轮分轮战绩与逐局明细</h3>
+          <div id="resultsRoundTabs" class="round-tabs"></div>
+        </div>
+        <div id="resultsRoundBody"></div>
+      </div>
+
       <div id="resultsArchiveBox" class="card" style="margin-top:16px">
         <div class="section-head">
           <h3 id="resultsExportTitle">终局数据导出（最后一轮完整数据 + 四轮总榜）与本地回放（100% 零流量）</h3>
           <span id="resultsRoundCacheStatus" class="badge">本轮已缓存 0/10 局录像</span>
         </div>
         <div class="archive-actions">
-          <button id="btnExportFinalRoundJson" class="btn-accent btn-sm">📦 一键导出第 4 轮完整数据与总榜 (.json)</button>
+          <button id="btnExportFinalReplayHtml" class="btn-primary btn-sm">🎬 一键下载全 4 轮可播放回放 (.html)</button>
+          <button id="btnExportFinalRoundJson" class="btn-accent btn-sm">📦 导出第 4 轮完整数据与总榜 (.json)</button>
           <button id="btnExportFinalRoundMd" class="btn-xs">📄 导出终局战报汇总 (.md)</button>
         </div>
-        <p class="muted small archive-note">仅打包全 4 轮总榜、荣誉称号与最后一轮本机已缓存逐帧录像（不再重复打包前 3 轮录像）。纯本地生成 0 额外流量，绝不向服务器补拉，且不含任何源码。</p>
+        <p class="muted small archive-note"><code>.html</code> 双击即可离线观看全赛所有本机已缓存局（含各轮榜与 <code>.mp4/.webm</code> 视频录制）；<code>.json</code> 为第 4 轮结构化数据与总榜。纯本地生成 0 额外流量，绝不向服务器补拉，且不含任何源码。</p>
         <div class="section-head" style="margin-top:12px">
           <h4 style="margin:0;font-size:13px;color:#cbd5e1">全 4 轮本地录像回放（仅播放本机已缓存局 · 0 流量）</h4>
         </div>
@@ -331,9 +350,26 @@
     </div>
   </div>
 
+  <!-- VIDEO EXPORT MODAL -->
+  <div id="videoExportModal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card card" style="width:min(460px,92vw)">
+      <div class="modal-head">
+        <h3>🎥 正在本地录制高清回放视频（0 服务器流量）</h3>
+      </div>
+      <div id="videoExportStatus" class="muted small">正在准备离屏画布与编码器...</div>
+      <div class="export-progress-track"><div id="videoExportBarFill" class="export-progress-fill"></div></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+        <span class="muted small">录制期间请保持本标签页在前台，完成后自动下载</span>
+        <button id="btnCancelVideoExport" type="button" class="btn-xs danger">取消录制</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 
   <script src="arena_canvas.js"></script>
+  <script src="replay_exporter.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
