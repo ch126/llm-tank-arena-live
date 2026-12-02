@@ -25,6 +25,8 @@
     lastKnownCompletedRound: 0,
     assetSourceCache: null,
     activeVideoExport: null,
+    prefetchingKeys: new Set(),
+    lastXRaySig: '',
     localPackCache: new Map(),    // `${roundNo}:${gameNo}` -> packed_v1 JSON cached from live playback
     localSummaryCache: new Map(), // `${roundNo}:${gameNo}` -> game_end summary
   };
@@ -43,6 +45,10 @@
     wallSnapshots: [],
     wallSnapCursor: 0,
     activeWalls: null,
+    activeBoard: null,
+    activeCols: 9,
+    activeRows: 9,
+    isOvertime: false,
     wallVer: 0,
     anchorFrame: 0,
     anchorMs: 0,
@@ -156,6 +162,9 @@
     state.lobbyStandingsTab = 'total';
     state.resultsRoundTab = null;
     state.lastKnownCompletedRound = 0;
+    state.prefetchingKeys.clear();
+    state.lastXRaySig = '';
+    $('xrayHudBar')?.classList.add('hidden');
     state.localPackCache.clear();
     state.localSummaryCache.clear();
     state.ws = null;
@@ -281,8 +290,21 @@
       } else if (msg.type === 'game_progress') {
         if (state.replayMode) return;
         const banner = $('gameOverlayBanner');
-        banner.textContent = `正在隔离沙盒推演第 ${msg.gameNo}/${msg.totalGames} 局 · 已模拟 ${msg.simSec}s / ${msg.maxGameSec}s...`;
+        banner.textContent = msg.isOvertime
+          ? `⚡ 正在隔离沙盒推演第 ${msg.gameNo}/${msg.totalGames} 局高爆加时赛 · 已模拟 ${msg.simSec}s...`
+          : `正在隔离沙盒推演第 ${msg.gameNo}/${msg.totalGames} 局 · 已模拟 ${msg.simSec}s / ${msg.maxGameSec}s...`;
         banner.classList.remove('hidden');
+      } else if (msg.type === 'game_prefetched') {
+        const pkKey = `${msg.roundNo}:${msg.gameNo}`;
+        if (!state.localPackCache.has(pkKey) && !state.prefetchingKeys.has(pkKey) && msg.liveUrl) {
+          state.prefetchingKeys.add(pkKey);
+          api(msg.liveUrl)
+            .then(pack => {
+              if (pack && !pack.isPartialIntro) state.localPackCache.set(pkKey, pack);
+            })
+            .catch(() => {})
+            .finally(() => state.prefetchingKeys.delete(pkKey));
+        }
       } else if (msg.type === 'game_init') {
         cancelActiveVideoExport();
         state.replayMode = false;
@@ -298,8 +320,9 @@
         initTelemetryDom(state.liveHeader);
         renderKillFeed();
         window.ArenaRenderer?.resetEffects(state.liveHeader);
+        renderXRayHudBar();
         if (msg.sync) {
-          startSyncedGamePlayer(msg.data, msg.sync);
+          startSyncedGamePlayer(msg.data, msg.sync, msg.introPack || null);
         }
       } else if (msg.type === 'playback_sync') {
         if (!state.replayMode && player.gameKey && msg.roundNo === state.liveHeader?.roundNo && msg.gameNo === state.liveHeader?.gameNo) {
@@ -341,9 +364,9 @@
         const winPlayer = state.liveHeader?.players?.find(p => p.seatId === winRow?.seatId);
         const banner = $('gameOverlayBanner');
         banner.textContent = d.timedOut
-          ? `第 ${d.gameNo} 局到达 ${state.liveHeader?.maxGameSec || 120}s 上限（判平局·存活顺位分减半）`
+          ? `第 ${d.gameNo} 局到达时限（判平局·存活顺位分减半）`
           : winPlayer
-            ? `第 ${d.gameNo} 局胜者：${winPlayer.tankName}（+${winRow.score} 分）`
+            ? `${d.overtime ? '⚡ 加时决胜者' : `第 ${d.gameNo} 局胜者`}：${winPlayer.tankName}（+${winRow.score} 分）`
             : `第 ${d.gameNo} 局同归于尽平局`;
         banner.classList.remove('hidden');
       } else if (msg.type === 'round_complete') {
@@ -405,12 +428,15 @@
 
   function renderLobby(room) {
     const targetVer = room.currentRound - 1;
+    const effBoard = room.effectiveBoard || { cols: 9, rows: 9 };
+    const otHint = room.config.overtimeOn !== false ? ` · 平局缩圈加时 ${room.config.overtimeMaxSec || 45}s` : '';
+    const mapHint = `当前地形 ${effBoard.cols}×${effBoard.rows}${otHint}`;
     $('lobbyTitle').textContent = room.phase === 'LOBBY'
       ? `第 1 轮备战室 · 上传初版代码 (v0)`
       : `第 ${room.currentRound} 轮迭代期 · 上传进化版本 (v${targetVer})`;
     $('lobbySubtitle').textContent = room.phase === 'LOBBY'
-      ? `每轮打 ${room.gamesPerRound} 局（单局最长 ${room.config.maxGameSec}s）。严禁使用场外数据各自优化。`
-      : `请仅基于系统分发的第 1–${room.currentRound - 1} 轮战报优化算法；倒计时结束未传新版将自动沿用上版。`;
+      ? `每轮打 ${room.gamesPerRound} 局（单局常规 ${room.config.maxGameSec}s · ${mapHint}）。严禁使用场外数据各自优化。`
+      : `请仅基于系统分发的第 1–${room.currentRound - 1} 轮战报优化算法（${mapHint}）；倒计时结束未传新版将自动沿用上版。`;
 
     // Timer
     if (room.phase === 'ITERATING' && room.iterationDeadline) {
@@ -432,6 +458,8 @@
     // Host controls
     if (room.isHost) {
       $('hostCapacityControls').classList.remove('hidden');
+      $('hostMapControls')?.classList.remove('hidden');
+      if ($('selHostMapSize')) $('selHostMapSize').value = room.config.mapSize || 'auto';
       $('btnStartRound').classList.remove('hidden');
       $('capDisplay').textContent = `${room.seatCapacity} 席`;
       $('btnCapMinus').disabled = room.seatCapacity <= Math.max(2, room.occupiedCount);
@@ -441,6 +469,7 @@
       $('btnStartRound').disabled = occupiedSeats.length < 2 || (room.phase === 'LOBBY' && !allReadyLobby);
     } else {
       $('hostCapacityControls').classList.add('hidden');
+      $('hostMapControls')?.classList.add('hidden');
       $('btnStartRound').classList.add('hidden');
     }
 
@@ -606,6 +635,10 @@
       const text = `🧱 ${nameOf(ev.seatId)} 破墙开通新通道`;
       return { t: ev.t, tStr, kind: 'wallbreak', css: 'feed-wallbreak', color: '#38bdf8', text, highlight: '' };
     }
+    if (ev.type === 'overtime') {
+      const text = `⚡ 拖入平局！剩余 ${ev.survivors?.length || 2} 辆坦克进入 ${ev.cols}×${ev.rows} 高爆缩圈加时赛！`;
+      return { t: ev.t, tStr, kind: 'overtime', css: 'feed-overtime', color: '#f43f5e', text, highlight: text };
+    }
 
     // Default: kill / suicide
     const vName = nameOf(ev.victim);
@@ -631,8 +664,11 @@
     const roundWeight = Number(header.roundWeight) || 1.0;
     const tanksBySeat = new Map((frame?.tanks || []).map(x => [x.seatId, x]));
     const aliveCount = (frame?.tanks || []).filter(x => x.alive).length;
-    const maxSec = Number(header.maxGameSec) || 120;
-    const timedOut = Boolean((frame?.t || 0) >= maxSec - 0.05 && aliveCount > 1);
+    const baseMaxSec = Number(header.maxGameSec) || 120;
+    const effectiveMaxSec = header.overtime
+      ? (Number(header.overtime.startSec || baseMaxSec) + Number(header.overtime.maxSec || 45))
+      : baseMaxSec;
+    const timedOut = Boolean((frame?.t || 0) >= effectiveMaxSec - 0.05 && aliveCount > 1);
     const endedDur = aliveCount <= 1 && header.durationSec && (frame?.t || 0) >= header.durationSec
       ? header.durationSec
       : (frame?.t || 0);
@@ -821,13 +857,64 @@
     }
   }
 
+  function renderXRayHudBar() {
+    const bar = $('xrayHudBar');
+    if (!bar) return;
+    const sum = window.ArenaRenderer?.getXRaySummary?.();
+    if (!sum || !sum.enabled) {
+      if (state.lastXRaySig !== '') {
+        state.lastXRaySig = '';
+        bar.classList.add('hidden');
+      }
+      return;
+    }
+    bar.classList.remove('hidden');
+    if (!sum.tankName) {
+      if (state.lastXRaySig !== 'idle') {
+        state.lastXRaySig = 'idle';
+        bar.innerHTML = '<div class="xray-hud-left"><strong style="color:#d4af37">🔬 X-RAY 弹道透视已开启</strong><span class="muted">点击场上任意坦克可切换锁定目标</span></div>';
+      }
+      return;
+    }
+    const clearStr = sum.minPx < 90 ? `${sum.minPx.toFixed(1)}px` : 'SAFE';
+    const clearCls = sum.minPx < 6 ? 'xray-clear-bad' : sum.minPx < 20 ? 'xray-clear-warn' : 'xray-clear-safe';
+    const sig = `${sum.seatId}|${sum.pinned ? 1 : 0}|${sum.threatCount}|${clearStr}|${sum.maneuver}`;
+    if (state.lastXRaySig === sig) return;
+    state.lastXRaySig = sig;
+    bar.innerHTML = `
+      <div class="xray-hud-left">
+        <span style="color:#d4af37;font-family:monospace;font-weight:800">🔬 X-RAY //</span>
+        <i class="swatch" style="background:${sum.colorCss || '#fbbf24'}"></i>
+        <strong>${escapeHtml(sum.tankName)}</strong>
+        ${sum.pinned ? '<span class="badge model">PIN</span>' : ''}
+        <span class="muted">1.0s 透视 · 威胁弹 <strong>${sum.threatCount}</strong> 颗</span>
+        <span class="${clearCls}">净距 ${clearStr}</span>
+        <span>动作：<strong>${escapeHtml(sum.maneuver)}</strong></span>
+      </div>
+      <div class="xray-hud-right muted small">点击场上坦克可切换锁定</div>
+    `;
+  }
+
   function renderMatchTelemetry() {
     const f = state.liveFrame;
     const h = state.liveHeader;
     if (!f || !h) return;
-    const clockStr = `${f.t.toFixed(1)}s / ${h.maxGameSec}s`;
+    const ot = h.overtime;
     const clockEl = $('matchClock');
-    if (clockEl.textContent !== clockStr) clockEl.textContent = clockStr;
+    if (ot && f.t >= ot.startSec) {
+      const otElapsed = Math.max(0, f.t - ot.startSec).toFixed(1);
+      const otStr = `⚡ 加时 +${otElapsed}s / ${ot.maxSec}s`;
+      if (clockEl.textContent !== otStr) {
+        clockEl.textContent = otStr;
+        clockEl.classList.add('clock-overtime');
+      }
+      const otSeedStr = `Seed #${h.seed} · ⚡ 加时 ${ot.cols}×${ot.rows}`;
+      if ($('matchSeed').textContent !== otSeedStr) $('matchSeed').textContent = otSeedStr;
+    } else {
+      const clockStr = `${f.t.toFixed(1)}s / ${h.maxGameSec}s`;
+      if (clockEl.textContent !== clockStr) clockEl.textContent = clockStr;
+      clockEl.classList.remove('clock-overtime');
+    }
 
     initTelemetryDom(h);
     const ranked = computeLiveStandings(h, f, state.killFeed);
@@ -985,6 +1072,12 @@
       out.activeWalls = player.activeWalls;
       out.wallVer = player.wallVer;
     }
+    if (player.activeBoard) {
+      out.activeBoard = player.activeBoard;
+      out.activeCols = player.activeCols;
+      out.activeRows = player.activeRows;
+      out.isOvertime = player.isOvertime;
+    }
     if (window.ArenaRenderer?.getXRay() && f0 && f1 && f0 !== f1) {
       const b0 = f0.bullets || [];
       const b1 = f1.bullets || [];
@@ -1059,6 +1152,10 @@
     while (player.wallSnapCursor < player.wallSnapshots.length && player.wallSnapshots[player.wallSnapCursor].t <= tSec) {
       const snap = player.wallSnapshots[player.wallSnapCursor++];
       player.activeWalls = snap.walls;
+      if (snap.board) player.activeBoard = snap.board;
+      if (snap.cols) player.activeCols = snap.cols;
+      if (snap.rows) player.activeRows = snap.rows;
+      if (snap.isOvertime) player.isOvertime = true;
       player.wallVer += 1;
     }
 
@@ -1165,6 +1262,7 @@
         const decorated = decorateFrameWithWalls(interp, f0, f1);
         state.liveFrame = decorated;
         window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, decorated, dtReal);
+        renderXRayHudBar();
         renderMatchTelemetry();
         updateReplayScrubberUI(i0, interp.t);
       }
@@ -1194,12 +1292,38 @@
     player.wallSnapshots = pack.wallSnapshots || [];
     player.wallSnapCursor = 0;
     player.activeWalls = pack.header?.walls || null;
+    player.activeBoard = pack.header?.board || null;
+    player.activeCols = pack.header?.cols || 9;
+    player.activeRows = pack.header?.rows || 9;
+    player.isOvertime = false;
     player.wallVer = 0;
     player.fps = pack.fps || 30;
   }
 
-  async function startSyncedGamePlayer(header, sync) {
+  function upgradePlayerPack(fullPack) {
+    if (!fullPack || !Array.isArray(fullPack.frames)) return;
+    const prevUnpacked = player.unpacked || [];
+    const nextUnpacked = new Array(fullPack.frames.length);
+    const keepLen = Math.min(prevUnpacked.length, nextUnpacked.length);
+    for (let i = 0; i < keepLen; i++) {
+      if (prevUnpacked[i]) nextUnpacked[i] = prevUnpacked[i];
+    }
+    player.pack = fullPack;
+    player.unpacked = nextUnpacked;
+    player.sfx = fullPack.sfx || [];
+    player.eventsAll = Array.isArray(fullPack.events) && fullPack.events.length
+      ? fullPack.events
+      : (fullPack.killFeed || []).map(k => ({ type: 'kill', ...k }));
+    player.wallSnapshots = fullPack.wallSnapshots || [];
+    player.fps = fullPack.fps || 30;
+    if (!player.active && !player.paused && !player.isReplay) {
+      startRafLoop();
+    }
+  }
+
+  async function startSyncedGamePlayer(header, sync, introPack = null) {
     stopPlayerLoop();
+    const cacheKey = `${header.roundNo}:${header.gameNo}`;
     const gKey = `${header.roundNo}:${header.gameNo}:${header.seed}`;
     player.isReplay = false;
     player.gameKey = gKey;
@@ -1212,13 +1336,43 @@
     player.wallSnapshots = [];
     player.wallSnapCursor = 0;
     player.activeWalls = header.walls || null;
+    player.activeBoard = header.board || null;
+    player.activeCols = header.cols || 9;
+    player.activeRows = header.rows || 9;
+    player.isOvertime = false;
     player.wallVer = 0;
     applyPlaybackSync(sync);
 
+    // 1) Instant playback if full pack was already prefetched in background
+    const prefetched = state.localPackCache.get(cacheKey);
+    if (prefetched && prefetched.frames?.length && !prefetched.isPartialIntro) {
+      setupPackPlaybackState(prefetched);
+      startRafLoop();
+      return;
+    }
+
+    // 2) Instant playback from WS-embedded first 5s introPack, then upgrade seamlessly in background
+    if (introPack && Array.isArray(introPack.frames) && introPack.frames.length) {
+      setupPackPlaybackState(introPack);
+      startRafLoop();
+      if (!introPack.isPartialIntro) {
+        state.localPackCache.set(cacheKey, introPack);
+        return;
+      }
+      api(sync.liveUrl)
+        .then(fullPack => {
+          state.localPackCache.set(cacheKey, fullPack);
+          if (player.gameKey !== gKey || state.replayMode) return;
+          upgradePlayerPack(fullPack);
+        })
+        .catch(() => {});
+      return;
+    }
+
+    // 3) Fallback full HTTP fetch
     try {
       const pack = await api(sync.liveUrl);
-      // Cache unconditionally in local browser memory so export & replay consume 0 extra server traffic
-      state.localPackCache.set(`${header.roundNo}:${header.gameNo}`, pack);
+      state.localPackCache.set(cacheKey, pack);
       if (player.gameKey !== gKey || state.replayMode) return;
       setupPackPlaybackState(pack);
       startRafLoop();
@@ -1805,6 +1959,10 @@
     player.eventCursor = 0;
     player.wallSnapCursor = 0;
     player.activeWalls = player.pack.header?.walls || null;
+    player.activeBoard = player.pack.header?.board || null;
+    player.activeCols = player.pack.header?.cols || 9;
+    player.activeRows = player.pack.header?.rows || 9;
+    player.isOvertime = false;
     player.wallVer = 0;
     state.killFeed = [];
     state.feedEvents = [];
@@ -1817,6 +1975,7 @@
     const decorated = decorateFrameWithWalls(targetFrame, targetFrame, nextFrame);
     state.liveFrame = decorated;
     window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, decorated, 1 / 60);
+    renderXRayHudBar();
     renderMatchTelemetry();
     updateReplayScrubberUI(idx, targetFrame.t);
   }
@@ -1849,6 +2008,7 @@
     initTelemetryDom(pack.header);
     renderKillFeed();
     window.ArenaRenderer?.resetEffects(pack.header);
+    renderXRayHudBar();
     updateReplayScrubberUI(0, 0);
     startRafLoop();
   }
@@ -1938,6 +2098,7 @@
           iterationMinutes: Number($('createIterMin').value),
           powerupsOn: $('createPowerups').checked,
           progressiveScoring: $('createProgressive').checked,
+          overtimeOn: $('createOvertime') ? $('createOvertime').checked : true,
           shareSourceAfterMatch: $('createShareSource').checked,
         }),
       });
@@ -2045,6 +2206,22 @@
       });
     } catch (err) { toast(err.message, true); }
   };
+  if ($('selHostMapSize')) {
+    $('selHostMapSize').onchange = async () => {
+      try {
+        const res = await api(`/api/rooms/${state.code}/map-size`, {
+          method: 'POST',
+          body: JSON.stringify({ token: state.token, mapSize: $('selHostMapSize').value }),
+        });
+        toast(`地形已调整为 ${res.effective.cols}×${res.effective.rows}`);
+      } catch (err) {
+        if ($('selHostMapSize') && state.room?.config?.mapSize) {
+          $('selHostMapSize').value = state.room.config.mapSize;
+        }
+        toast(err.message, true);
+      }
+    };
+  }
 
   $('selBaseModel').onchange = () => {
     $('customModelWrap').classList.toggle('hidden', $('selBaseModel').value !== 'Custom');
@@ -2215,6 +2392,7 @@
     if (state.liveHeader && state.liveFrame) {
       window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, state.liveFrame);
     }
+    renderXRayHudBar();
   };
   $('btnToggleBanner').onclick = () => {
     state.bannerEnabled = !state.bannerEnabled;
@@ -2231,6 +2409,7 @@
     if (!state.liveHeader || !state.liveFrame || !window.ArenaRenderer?.getXRay()) return;
     const pinned = window.ArenaRenderer.pinXRayAtCanvas($('arenaCanvas'), state.liveHeader, state.liveFrame, e.clientX, e.clientY);
     window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, state.liveFrame);
+    renderXRayHudBar();
     if (pinned) {
       const p = (state.liveHeader.players || []).find(x => x.seatId === pinned);
       toast(`X-Ray 已锁定 ${p ? p.tankName : `#${pinned}`}`);

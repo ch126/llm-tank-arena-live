@@ -246,6 +246,12 @@ function createArenaServer(opts = {}) {
           return sendJson(res, 200, { ok: true, seatCapacity: cap });
         }
 
+        if (req.method === 'POST' && sub === 'map-size') {
+          const body = await readJsonBody(req);
+          const mapRes = manager.setMapSize(code, body.token, body.mapSize);
+          return sendJson(res, 200, { ok: true, ...mapRes });
+        }
+
         if (req.method === 'POST' && sub === 'preflight') {
           if (!limitPreflight(clientIp)) {
             return sendJson(res, 429, { error: '上传预检过于频繁，请稍后再试。' });
@@ -356,7 +362,7 @@ function createArenaServer(opts = {}) {
     }
   });
 
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', perMessageDeflate: true });
   const heartbeat = setInterval(() => {
     for (const ws of wss.clients) {
       if (ws.isAlive === false) {

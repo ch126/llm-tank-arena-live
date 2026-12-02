@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const { Worker } = require('worker_threads');
 const { computeLineDiff } = require('./ai_sandbox');
+const { MAP_PRESETS, resolveBoardSize } = require('./sim_engine');
 const {
   getRoundWeight,
   aggregateStandings,
@@ -79,6 +80,27 @@ function buildPackedWireCache(pack) {
   const jsonBuf = Buffer.from(JSON.stringify(pack), 'utf8');
   const gzBuf = jsonBuf.length >= 1024 ? zlib.gzipSync(jsonBuf, { level: 6 }) : null;
   return { pack, jsonBuf, gzBuf };
+}
+
+function buildIntroPack(packed, introFrames = 150) {
+  if (!packed || !Array.isArray(packed.frames) || packed.frames.length <= introFrames) {
+    return { ...packed, isPartialIntro: false };
+  }
+  const cutoffSec = (packed.frames[introFrames - 1]?.[0] ?? 5.0) + 0.25;
+  return {
+    format: packed.format,
+    fps: packed.fps,
+    header: packed.header,
+    seats: packed.seats,
+    weapons: packed.weapons,
+    frames: packed.frames.slice(0, introFrames),
+    sfx: (packed.sfx || []).filter(s => s[0] <= cutoffSec),
+    killFeed: (packed.killFeed || []).filter(k => k.t <= cutoffSec),
+    events: (packed.events || []).filter(e => e.t <= cutoffSec),
+    wallSnapshots: (packed.wallSnapshots || []).filter(w => w.t <= cutoffSec),
+    standings: packed.standings || [],
+    isPartialIntro: true,
+  };
 }
 
 function genCode() {
@@ -184,6 +206,11 @@ class RoomManager {
     const gamesPerRound = Number.isFinite(gamesPerRoundRaw)
       ? Math.max(1, Math.min(30, Math.round(gamesPerRoundRaw)))
       : 10;
+    const overtimeMaxSecRaw = Number(opts.overtimeMaxSec);
+    const overtimeMaxSec = Number.isFinite(overtimeMaxSecRaw)
+      ? Math.max(3, Math.min(60, overtimeMaxSecRaw))
+      : (maxGameSec >= 30 ? 45 : Math.max(4, Math.round(maxGameSec)));
+    const mapSize = opts.mapSize && MAP_PRESETS[opts.mapSize] ? opts.mapSize : 'auto';
 
     const hostToken = genToken();
     const hostNickname = String(opts.nickname || '房主').trim().slice(0, 18) || '房主';
@@ -212,6 +239,9 @@ class RoomManager {
         maxGameSec,
         powerupsOn: opts.powerupsOn !== false,
         progressiveScoring: !!opts.progressiveScoring,
+        overtimeOn: opts.overtimeOn !== false,
+        overtimeMaxSec,
+        mapSize,
         interGameDelayMs: Number.isFinite(Number(opts.interGameDelayMs)) ? Number(opts.interGameDelayMs) : 2200,
       },
       playbackSpeed: 1,
@@ -223,6 +253,7 @@ class RoomManager {
       spectators: new Map(), // token -> { nickname }
       rounds: [], // [{ roundNo, games: [...] }]
       activeRound: null, // live in-progress round for intra-round live standings
+      prefetchedPacks: new Map(), // `${roundNo}:${gameNo}` -> { header, gameResult, packed, wireCache }
       liveState: null, // current game snapshot header + last frame
       honors: [],
       archivePath: null,
@@ -381,6 +412,32 @@ class RoomManager {
 
     this.broadcastRoomState(room);
     return room.seats.length;
+  }
+
+  setMapSize(code, token, mapSizeRaw) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    if (token !== room.hostToken) throw new Error('仅房主可以调整比赛地形大小。');
+    if (room.phase !== 'LOBBY' && room.phase !== 'ITERATING') {
+      throw new Error('战斗进行中暂不可修改地形大小，请等本轮结束。');
+    }
+    const nextSize = String(mapSizeRaw || 'auto').trim();
+    if (nextSize !== 'auto' && !MAP_PRESETS[nextSize]) {
+      throw new Error(`不支持的地形尺寸：${nextSize}`);
+    }
+    const occupiedCount = room.seats.filter(s => !!s.playerToken).length;
+    if (nextSize !== 'auto') {
+      const p = MAP_PRESETS[nextSize];
+      if (p.cols * p.rows < occupiedCount) {
+        throw new Error(`所选地形 ${p.cols}×${p.rows}（${p.cols * p.rows} 格）容不下当前 ${occupiedCount} 名选手。`);
+      }
+    }
+    room.config.mapSize = nextSize;
+    this.broadcastRoomState(room);
+    return {
+      mapSize: room.config.mapSize,
+      effective: resolveBoardSize(Math.max(2, occupiedCount), room.config.mapSize),
+    };
   }
 
   async uploadAndPreflight(code, token, payload) {
@@ -598,6 +655,9 @@ class RoomManager {
           powerupsOn: room.config.powerupsOn,
           roundWeight,
           maxGameSec: room.config.maxGameSec,
+          mapSize: room.config.mapSize || 'auto',
+          overtimeOn: room.config.overtimeOn !== false,
+          overtimeMaxSec: room.config.overtimeMaxSec || 45,
           players: playersPayload,
         },
         p => {
@@ -609,6 +669,7 @@ class RoomManager {
               totalGames: room.gamesPerRound,
               simSec: p.simSec,
               maxGameSec: p.maxGameSec,
+              isOvertime: !!p.isOvertime,
             });
           }
         }
@@ -622,11 +683,36 @@ class RoomManager {
       return job;
     };
 
+    const buildHeaderForGame = (gameResult, priorScores) => ({
+      roundNo,
+      gameNo: gameResult.gameNo,
+      totalGames: room.gamesPerRound,
+      seed: gameResult.seed,
+      cols: gameResult.cols,
+      rows: gameResult.rows,
+      board: gameResult.board,
+      walls: gameResult.walls,
+      overtime: gameResult.overtime || null,
+      rosterColors: gameResult.rosterColors,
+      durationSec: gameResult.durationSec,
+      timedOut: gameResult.timedOut,
+      maxGameSec: room.config.maxGameSec,
+      roundWeight,
+      priorScores,
+      players: playersPayload.map(p => ({
+        seatId: p.seatId,
+        tankName: p.tankName,
+        baseModel: p.baseModel,
+        version: p.version,
+      })),
+    });
+
     // Start only game 1 immediately so a 2-vCPU host never contends during first-game generation
     startGameJob(1);
 
     const roundGames = [];
     room.activeRound = { roundNo, weight: roundWeight, games: roundGames };
+    room.prefetchedPacks.clear();
     let nextJobTimer = null;
 
     try {
@@ -646,38 +732,29 @@ class RoomManager {
         room._waitingGameNo = 0;
         jobs.delete(gameNo);
 
-        const priorStandings = aggregateStandings(occupied, [...room.rounds, room.activeRound]);
-        const priorScores = Object.fromEntries(priorStandings.map(s => [s.seatId, s.totalScore]));
+        const prefKey = `${roundNo}:${gameNo}`;
+        const pref = room.prefetchedPacks.get(prefKey);
+        let gameHeader;
+        let packed;
+        let wireCache;
+        let priorScores;
+        if (pref) {
+          gameHeader = pref.header;
+          packed = pref.packed;
+          wireCache = pref.wireCache;
+          priorScores = pref.header.priorScores;
+          room.prefetchedPacks.delete(prefKey);
+        } else {
+          const priorStandings = aggregateStandings(occupied, [...room.rounds, room.activeRound]);
+          priorScores = Object.fromEntries(priorStandings.map(s => [s.seatId, s.totalScore]));
+          gameHeader = buildHeaderForGame(gameResult, priorScores);
+          packed = packGameForClient(gameHeader, gameResult);
+          wireCache = buildPackedWireCache(packed);
+        }
 
-        const gameHeader = {
-          roundNo,
-          gameNo,
-          totalGames: room.gamesPerRound,
-          seed: gameResult.seed,
-          cols: gameResult.cols,
-          rows: gameResult.rows,
-          board: gameResult.board,
-          walls: gameResult.walls,
-          rosterColors: gameResult.rosterColors,
-          durationSec: gameResult.durationSec,
-          timedOut: gameResult.timedOut,
-          maxGameSec: room.config.maxGameSec,
-          roundWeight,
-          priorScores,
-          players: playersPayload.map(p => ({
-            seatId: p.seatId,
-            tankName: p.tankName,
-            baseModel: p.baseModel,
-            version: p.version,
-          })),
-        };
-
-        // Pre-pack & pre-gzip once BEFORE game_init so concurrent clients download zero-CPU Buffers
-        const packed = packGameForClient(gameHeader, gameResult);
-        const wireCache = buildPackedWireCache(packed);
         const leadInMs = Number.isFinite(Number(room.config.playbackLeadInMs))
           ? Math.max(0, Number(room.config.playbackLeadInMs))
-          : (room.config.interGameDelayMs >= 500 ? 500 : 0);
+          : (room.config.interGameDelayMs >= 500 ? 120 : 0);
 
         const now = Date.now();
         room.liveState = {
@@ -685,6 +762,7 @@ class RoomManager {
           gameResult,
           packedCache: packed,
           wireCache,
+          introPack: buildIntroPack(packed, 150),
           fps: 30,
           totalFrames: gameResult.frames.length,
           anchorFrame: 0,
@@ -696,6 +774,7 @@ class RoomManager {
           type: 'game_init',
           data: gameHeader,
           sync: this._buildLiveSync(room),
+          introPack: room.liveState.introPack,
         });
 
         if (gameResult.frames.length) {
@@ -709,20 +788,43 @@ class RoomManager {
           });
         }
 
-        // Stagger next single Worker slightly after game_init burst so HTTP downloads finish smoothly
+        // Precompute & prefetch next game cleanly in background while current game plays back
         if (gameNo + 1 <= room.gamesPerRound) {
           if (nextJobTimer) {
             clearTimeout(nextJobTimer);
             nextJobTimer = null;
           }
+          const nextGNo = gameNo + 1;
+          const nextRoundSnapshot = { roundNo, weight: roundWeight, games: [...roundGames, gameResult] };
+          const nextPriorStandings = aggregateStandings(occupied, [...room.rounds, nextRoundSnapshot]);
+          const nextPriorScores = Object.fromEntries(nextPriorStandings.map(s => [s.seatId, s.totalScore]));
+          const schedulePrefetch = () => {
+            const nj = startGameJob(nextGNo);
+            nj.promise.then(nextRes => {
+              if (!room.activeRound || room.activeRound.roundNo !== roundNo) return;
+              if (room.liveState?.header?.gameNo !== gameNo) return;
+              const pKey = `${roundNo}:${nextGNo}`;
+              if (room.prefetchedPacks.has(pKey)) return;
+              const nHeader = buildHeaderForGame(nextRes, nextPriorScores);
+              const nPacked = packGameForClient(nHeader, nextRes);
+              const nWireCache = buildPackedWireCache(nPacked);
+              room.prefetchedPacks.set(pKey, { header: nHeader, gameResult: nextRes, packed: nPacked, wireCache: nWireCache });
+              this.broadcastEvent(room, {
+                type: 'game_prefetched',
+                roundNo,
+                gameNo: nextGNo,
+                liveUrl: `/api/rooms/${room.code}/live-game?round=${roundNo}&game=${nextGNo}`,
+              });
+            }).catch(() => {});
+          };
           if (leadInMs > 0) {
             nextJobTimer = setTimeout(() => {
               nextJobTimer = null;
-              startGameJob(gameNo + 1);
+              schedulePrefetch();
             }, leadInMs);
             if (nextJobTimer.unref) nextJobTimer.unref();
           } else {
-            startGameJob(gameNo + 1);
+            schedulePrefetch();
           }
         }
 
@@ -749,6 +851,7 @@ class RoomManager {
           seed: gameResult.seed,
           durationSec: gameResult.durationSec,
           timedOut: gameResult.timedOut,
+          overtime: Boolean(gameResult.overtime),
           winnerId: gameResult.winnerId,
           standings: gameResult.standings,
           liveStandings,
@@ -767,6 +870,7 @@ class RoomManager {
         clearTimeout(nextJobTimer);
         nextJobTimer = null;
       }
+      room.prefetchedPacks.clear();
       room.activeRound = null;
     }
 
@@ -922,6 +1026,7 @@ class RoomManager {
       rows: g.rows,
       board: g.board,
       walls: g.walls,
+      overtime: g.overtime || null,
       rosterColors: g.rosterColors,
       durationSec: g.durationSec,
       timedOut: g.timedOut,
@@ -955,6 +1060,11 @@ class RoomManager {
         room.liveState.wireCache = buildPackedWireCache(room.liveState.packedCache);
       }
       return room.liveState.wireCache;
+    }
+
+    const pref = room.prefetchedPacks?.get(`${rNo}:${gNo}`);
+    if (pref?.wireCache) {
+      return pref.wireCache;
     }
 
     const r = room.rounds.find(x => x.roundNo === rNo);
@@ -1050,6 +1160,7 @@ class RoomManager {
       occupiedCount: occupied.length,
       spectatorCount: room.spectators.size,
       config: room.config,
+      effectiveBoard: resolveBoardSize(Math.max(2, occupied.length), room.config.mapSize),
       playbackSpeed: room.playbackSpeed,
       iterationDeadline: room.iterationDeadline,
       serverNow: Date.now(),
@@ -1091,6 +1202,7 @@ class RoomManager {
           rows: g.rows,
           durationSec: g.durationSec,
           timedOut: g.timedOut,
+          overtime: Boolean(g.overtime),
           winnerId: g.winnerId,
           standings: g.standings,
         })),
@@ -1131,6 +1243,7 @@ class RoomManager {
         type: 'game_init',
         data: room.liveState.header,
         sync: this._buildLiveSync(room),
+        introPack: room.liveState.introPack || null,
       }));
       if (room.liveState.frame) {
         ws.send(JSON.stringify({

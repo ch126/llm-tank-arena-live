@@ -201,6 +201,7 @@
     enabled: false,
     pinnedSeatId: 0,
   };
+  let lastXRaySummary = { enabled: false };
   const lastTransform = { ox: 0, oy: 0, scale: 1 };
 
   const vfx = {
@@ -395,23 +396,23 @@
 
   const staticLayerCache = { key: '', canvas: null };
 
-  function drawCyberStaticLayer(ctx, cw, ch, ox, oy, scale, header, walls, xrayOn) {
-    const b = header.board;
+  function drawCyberStaticLayer(ctx, cw, ch, ox, oy, scale, header, walls, xrayOn, boardRect = null, colsOverride = null, rowsOverride = null, isOvertime = false) {
+    const b = boardRect || header.board;
     const bw = b.x1 - b.x0;
     const bh = b.y1 - b.y0;
-    const cols = header.cols || 9;
-    const rows = header.rows || 9;
+    const cols = colsOverride || header.cols || 9;
+    const rows = rowsOverride || header.rows || 9;
     const cell = 72;
     const xStart = b.x0 + 1;
     const yStart = b.y0 + 1;
 
     const bgGrad = ctx.createLinearGradient(0, 0, cw, ch);
-    bgGrad.addColorStop(0, xrayOn ? '#030305' : '#050811');
-    bgGrad.addColorStop(1, xrayOn ? '#090806' : '#0c1324');
+    bgGrad.addColorStop(0, isOvertime ? '#0d060e' : (xrayOn ? '#030305' : '#050811'));
+    bgGrad.addColorStop(1, isOvertime ? '#180a16' : (xrayOn ? '#090806' : '#0c1324'));
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, cw, ch);
 
-    ctx.fillStyle = xrayOn ? 'rgba(212, 175, 55, 0.06)' : 'rgba(212, 175, 55, 0.045)';
+    ctx.fillStyle = isOvertime ? 'rgba(244, 63, 94, 0.08)' : (xrayOn ? 'rgba(212, 175, 55, 0.06)' : 'rgba(212, 175, 55, 0.045)');
     for (let x = 24; x < cw; x += 48) {
       for (let y = 24; y < ch; y += 48) ctx.fillRect(x, y, 2, 2);
     }
@@ -420,13 +421,13 @@
     ctx.translate(ox, oy);
     ctx.scale(scale, scale);
 
-    ctx.fillStyle = xrayOn ? '#050507' : '#0b1222';
+    ctx.fillStyle = isOvertime ? '#130914' : (xrayOn ? '#050507' : '#0b1222');
     ctx.fillRect(b.x0, b.y0, bw, bh);
-    ctx.strokeStyle = xrayOn ? 'rgba(212, 175, 55, 0.68)' : 'rgba(212, 175, 55, 0.45)';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = isOvertime ? 'rgba(244, 63, 94, 0.80)' : (xrayOn ? 'rgba(212, 175, 55, 0.68)' : 'rgba(212, 175, 55, 0.45)');
+    ctx.lineWidth = isOvertime ? 2.6 : 2;
     ctx.strokeRect(b.x0 - 1, b.y0 - 1, bw + 2, bh + 2);
 
-    ctx.strokeStyle = xrayOn ? 'rgba(212, 175, 55, 0.08)' : 'rgba(56, 189, 248, 0.08)';
+    ctx.strokeStyle = isOvertime ? 'rgba(244, 63, 94, 0.14)' : (xrayOn ? 'rgba(212, 175, 55, 0.08)' : 'rgba(56, 189, 248, 0.08)');
     ctx.lineWidth = 1;
     for (let i = 0; i <= cols; i++) {
       const gx = xStart + cell * i;
@@ -448,24 +449,24 @@
 
     // Walls (baked once per maze/wallbreak into offscreen static cache)
     if (xrayOn) {
-      ctx.fillStyle = '#d4af37';
+      ctx.fillStyle = isOvertime ? '#fb7185' : '#d4af37';
       for (const w of walls) ctx.fillRect(w.x0, w.y0, w.x1 - w.x0, w.y1 - w.y0);
     } else {
       ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
       for (const w of walls) {
         ctx.fillRect(w.x0 + 1, w.y0 + 2, w.x1 - w.x0, w.y1 - w.y0);
       }
-      ctx.fillStyle = '#1e293b';
+      ctx.fillStyle = isOvertime ? '#2a1626' : '#1e293b';
       for (const w of walls) {
         ctx.fillRect(w.x0, w.y0, w.x1 - w.x0, w.y1 - w.y0);
       }
-      ctx.fillStyle = '#475569';
+      ctx.fillStyle = isOvertime ? '#fb7185' : '#475569';
       for (const w of walls) {
         ctx.fillRect(w.x0, w.y0, w.x1 - w.x0, Math.min(1.2, w.y1 - w.y0));
       }
     }
 
-    ctx.strokeStyle = 'rgba(212, 175, 55, 0.75)';
+    ctx.strokeStyle = isOvertime ? '#fbbf24' : 'rgba(212, 175, 55, 0.75)';
     ctx.lineWidth = 2.4;
     const bLen = 16;
     for (const [cx, cy, dx, dy] of [
@@ -481,16 +482,17 @@
     ctx.restore();
   }
 
-  function getStaticLayerCanvas(cw, ch, ox, oy, scale, header, walls, wallVer, xrayOn) {
+  function getStaticLayerCanvas(cw, ch, ox, oy, scale, header, walls, wallVer, xrayOn, boardRect, curCols, curRows, isOvertime) {
     if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null;
-    const key = `cyber:${xrayOn ? 1 : 0}:${cw}x${ch}:${header.roundNo}:${header.gameNo}:${header.seed}:${wallVer}`;
+    const dimTag = `${Math.round(boardRect.x1 - boardRect.x0)}x${Math.round(boardRect.y1 - boardRect.y0)}`;
+    const key = `cyber:${xrayOn ? 1 : 0}:${isOvertime ? 1 : 0}:${dimTag}:${cw}x${ch}:${header.roundNo}:${header.gameNo}:${header.seed}:${wallVer}`;
     if (staticLayerCache.key === key && staticLayerCache.canvas) return staticLayerCache.canvas;
     const off = document.createElement('canvas');
     off.width = cw;
     off.height = ch;
     const octx = off.getContext('2d');
     if (!octx) return null;
-    drawCyberStaticLayer(octx, cw, ch, ox, oy, scale, header, walls, xrayOn);
+    drawCyberStaticLayer(octx, cw, ch, ox, oy, scale, header, walls, xrayOn, boardRect, curCols, curRows, isOvertime);
     staticLayerCache.key = key;
     staticLayerCache.canvas = off;
     return off;
@@ -699,7 +701,10 @@
   }
 
   function renderCyberScene(ctx, canvas, header, frame) {
-    const b = header.board;
+    const b = frame?.activeBoard || header.board;
+    const curCols = frame?.activeCols || header.cols || 9;
+    const curRows = frame?.activeRows || header.rows || 9;
+    const isOvertime = !!frame?.isOvertime;
     const bw = b.x1 - b.x0;
     const bh = b.y1 - b.y0;
     const cw = canvas.width;
@@ -721,15 +726,15 @@
     const wallVer = frame?.wallVer != null ? frame.wallVer : walls.length;
     const xrayOn = xrayState.enabled;
 
-    const cachedStatic = getStaticLayerCanvas(cw, ch, baseOx, baseOy, scale, header, walls, wallVer, xrayOn);
+    const cachedStatic = getStaticLayerCanvas(cw, ch, baseOx, baseOy, scale, header, walls, wallVer, xrayOn, b, curCols, curRows, isOvertime);
     if (cachedStatic) {
       if (sx || sy) {
-        ctx.fillStyle = xrayOn ? '#030305' : '#050811';
+        ctx.fillStyle = isOvertime ? '#0d060e' : (xrayOn ? '#030305' : '#050811');
         ctx.fillRect(0, 0, cw, ch);
       }
       ctx.drawImage(cachedStatic, sx, sy);
     } else {
-      drawCyberStaticLayer(ctx, cw, ch, ox, oy, scale, header, walls, xrayOn);
+      drawCyberStaticLayer(ctx, cw, ch, ox, oy, scale, header, walls, xrayOn, b, curCols, curRows, isOvertime);
     }
 
     ctx.save();
@@ -969,50 +974,26 @@
 
     ctx.restore();
 
-    // Screen-space X-Ray HUD telemetry card (top-right inside canvas)
+    // Update off-canvas X-Ray HUD telemetry summary (rendered outside canvas so zero battlefield is covered)
     if (xrayOn && focusTank) {
-      const tankName = nameMap[focusTank.seatId] || `#${focusTank.seatId}`;
-      const pinned = xrayState.pinnedSeatId === focusTank.seatId;
-      const cardW = Math.min(280, cw * 0.34);
-      const cardH = 112;
-      const cx = cw - cardW - 18;
-      const cy = 18;
-      ctx.save();
-      ctx.fillStyle = 'rgba(5, 5, 7, 0.90)';
-      ctx.strokeStyle = 'rgba(212, 175, 55, 0.72)';
-      ctx.lineWidth = 1.5;
-      roundRect(ctx, cx, cy, cardW, cardH, 9);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = '#d4af37';
-      ctx.font = '700 11px monospace';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'top';
-      ctx.fillText(`X-RAY // ${tankName}${pinned ? ' [PIN]' : ''}`, cx + 12, cy + 10);
-
-      ctx.fillStyle = '#f8fafc';
-      ctx.font = '700 13px "Segoe UI", "PingFang SC", sans-serif';
-      ctx.fillText(`1.0s 弹道透视 · 威胁弹 ${xrayThreatCount} 颗`, cx + 12, cy + 30);
-
-      ctx.fillStyle = xrayMinPx < 6 ? '#f43f5e' : '#fbbf24';
-      ctx.font = '700 14px monospace';
-      ctx.fillText(`MIN CLEARANCE: ${xrayMinPx < 90 ? xrayMinPx.toFixed(1) + ' px' : 'SAFE'}`, cx + 12, cy + 54);
-
-      ctx.fillStyle = '#cbd5e1';
-      ctx.font = '600 12px "Segoe UI", "PingFang SC", sans-serif';
-      ctx.fillText(`动作：${decodeManeuver(focusTank.keys || 0)}`, cx + 12, cy + 78);
-
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = '500 10px "Segoe UI", sans-serif';
-      ctx.fillText('点击场上坦克可切换锁定目标', cx + 12, cy + 96);
-      ctx.restore();
+      lastXRaySummary = {
+        enabled: true,
+        seatId: focusTank.seatId,
+        tankName: nameMap[focusTank.seatId] || `#${focusTank.seatId}`,
+        colorCss: seatColorCss(header, focusTank.seatId, 1.0),
+        pinned: xrayState.pinnedSeatId === focusTank.seatId,
+        threatCount: xrayThreatCount,
+        minPx: xrayMinPx,
+        maneuver: decodeManeuver(focusTank.keys || 0),
+      };
+    } else {
+      lastXRaySummary = { enabled: !!xrayOn };
     }
   }
 
   function renderArenaCanvas(canvas, header, frame, dtReal = 1 / 60) {
     if (!canvas || !header || !header.board) return;
-    const b = header.board;
+    const b = frame?.activeBoard || header.board;
     ensureHiDpiCanvas(canvas, b.x1 - b.x0, b.y1 - b.y0);
     stepEffects(header, frame, dtReal);
     const ctx = canvas.getContext('2d');
@@ -1022,11 +1003,20 @@
 
   function setXRay(flag) {
     xrayState.enabled = !!flag;
-    if (!xrayState.enabled) xrayState.pinnedSeatId = 0;
+    if (!xrayState.enabled) {
+      xrayState.pinnedSeatId = 0;
+      lastXRaySummary = { enabled: false };
+    } else {
+      lastXRaySummary = { enabled: true };
+    }
   }
 
   function getXRay() {
     return xrayState.enabled;
+  }
+
+  function getXRaySummary() {
+    return lastXRaySummary;
   }
 
   function pinXRayAtCanvas(canvas, header, frame, clientX, clientY) {
@@ -1064,6 +1054,7 @@
     seatColorCss,
     setXRay,
     getXRay,
+    getXRaySummary,
     pinXRayAtCanvas,
     decodeManeuver,
     WEAPON_META,

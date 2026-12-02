@@ -178,6 +178,10 @@
       const text = `🧱 ${nameOf(ev.seatId)} 破墙开通新通道`;
       return { t: ev.t, tStr, kind: 'wallbreak', css: 'feed-wallbreak', color: '#38bdf8', text, highlight: '' };
     }
+    if (ev.type === 'overtime') {
+      const text = `⚡ 拖入平局！剩余 ${ev.survivors?.length || 2} 辆坦克进入 ${ev.cols}×${ev.rows} 高爆缩圈加时赛！`;
+      return { t: ev.t, tStr, kind: 'overtime', css: 'feed-overtime', color: '#f43f5e', text, highlight: text };
+    }
 
     const vName = nameOf(ev.victim);
     const kName = ev.killer ? nameOf(ev.killer) : '';
@@ -202,8 +206,11 @@
     const roundWeight = Number(header.roundWeight) || 1.0;
     const tanksBySeat = new Map((frame?.tanks || []).map(x => [x.seatId, x]));
     const aliveCount = (frame?.tanks || []).filter(x => x.alive).length;
-    const maxSec = Number(header.maxGameSec) || 120;
-    const timedOut = Boolean((frame?.t || 0) >= maxSec - 0.05 && aliveCount > 1);
+    const baseMaxSec = Number(header.maxGameSec) || 120;
+    const effectiveMaxSec = header.overtime
+      ? (Number(header.overtime.startSec || baseMaxSec) + Number(header.overtime.maxSec || 45))
+      : baseMaxSec;
+    const timedOut = Boolean((frame?.t || 0) >= effectiveMaxSec - 0.05 && aliveCount > 1);
     const endedDur = aliveCount <= 1 && header.durationSec && (frame?.t || 0) >= header.durationSec
       ? header.durationSec
       : (frame?.t || 0);
@@ -367,7 +374,10 @@
     outCtx.fillStyle = '#cbd5e1';
     outCtx.font = '700 14px monospace';
     outCtx.textAlign = 'right';
-    outCtx.fillText(`Seed #${header.seed || 0} · ${header.cols || 9}×${header.rows || 9} · ${curT}s / ${dur}s`, W - 18, 25);
+    const otFlag = frame?.isOvertime ? '⚡加时 ' : '';
+    const dCols = frame?.activeCols || header.cols || 9;
+    const dRows = frame?.activeRows || header.rows || 9;
+    outCtx.fillText(`${otFlag}Seed #${header.seed || 0} · ${dCols}×${dRows} · ${curT}s / ${dur}s`, W - 18, 25);
 
     // Left Arena Canvas (740 x 656)
     outCtx.save();
@@ -635,6 +645,10 @@
       let eventCursor = 0;
       let wallSnapCursor = 0;
       let activeWalls = header.walls || null;
+      let activeBoard = header.board || null;
+      let activeCols = header.cols || 9;
+      let activeRows = header.rows || 9;
+      let isOvertime = false;
       let wallVer = 0;
       const killFeedSoFar = [];
       const feedFormatted = [];
@@ -645,9 +659,9 @@
       const winRow = (pack.standings || []).find(s => s.won);
       const winPlayer = (header.players || []).find(p => p.seatId === winRow?.seatId);
       const endBannerText = header.timedOut
-        ? `第 ${header.gameNo} 局到达 ${header.maxGameSec || 120}s 上限（平局）`
+        ? `第 ${header.gameNo} 局到达时限（平局）`
         : winPlayer
-          ? `第 ${header.gameNo} 局胜者：${winPlayer.tankName}（+${winRow.score} 分）`
+          ? `${header.overtime ? '⚡ 加时决胜者' : `第 ${header.gameNo} 局胜者`}：${winPlayer.tankName}（+${winRow.score} 分）`
           : `第 ${header.gameNo} 局同归于尽平局`;
 
       const prevXRay = window.ArenaRenderer?.getXRay?.() || false;
@@ -666,7 +680,12 @@
         if (!interp) return;
 
         while (wallSnapCursor < wallSnapshots.length && wallSnapshots[wallSnapCursor].t <= interp.t) {
-          activeWalls = wallSnapshots[wallSnapCursor++].walls;
+          const snap = wallSnapshots[wallSnapCursor++];
+          activeWalls = snap.walls;
+          if (snap.board) activeBoard = snap.board;
+          if (snap.cols) activeCols = snap.cols;
+          if (snap.rows) activeRows = snap.rows;
+          if (snap.isOvertime) isOvertime = true;
           wallVer += 1;
         }
         while (sfxCursor < sfxList.length && sfxList[sfxCursor][0] <= interp.t) {
@@ -690,7 +709,7 @@
           }
         }
 
-        const decorated = { ...interp, activeWalls, wallVer };
+        const decorated = { ...interp, activeWalls, activeBoard, activeCols, activeRows, isOvertime, wallVer };
         window.ArenaRenderer?.render(gameCanvas, header, decorated, dtReal);
         const ranked = computeLiveStandings(header, decorated, killFeedSoFar, opts.baseScoreMap || {}, opts.sortMode || 'total');
         drawCompositeVideoFrame(outCtx, gameCanvas, {
@@ -828,6 +847,10 @@
     eventCursor: 0,
     wallSnapCursor: 0,
     activeWalls: null,
+    activeBoard: null,
+    activeCols: 9,
+    activeRows: 9,
+    isOvertime: false,
     wallVer: 0,
     killFeed: [],
     feedEvents: [],
@@ -964,7 +987,12 @@
   function processAtTime(tSec, silent) {
     const h = st.header;
     while (st.wallSnapCursor < (st.pack.wallSnapshots || []).length && st.pack.wallSnapshots[st.wallSnapCursor].t <= tSec) {
-      st.activeWalls = st.pack.wallSnapshots[st.wallSnapCursor++].walls;
+      const snap = st.pack.wallSnapshots[st.wallSnapCursor++];
+      st.activeWalls = snap.walls;
+      if (snap.board) st.activeBoard = snap.board;
+      if (snap.cols) st.activeCols = snap.cols;
+      if (snap.rows) st.activeRows = snap.rows;
+      if (snap.isOvertime) st.isOvertime = true;
       st.wallVer += 1;
     }
     while (st.sfxCursor < (st.pack.sfx || []).length && st.pack.sfx[st.sfxCursor][0] <= tSec) {
@@ -990,7 +1018,8 @@
   function renderTelemetry(frame) {
     const h = st.header;
     if (!frame || !h) return;
-    $('clockLabel').textContent = frame.t.toFixed(1) + 's / ' + (h.durationSec || 0).toFixed(1) + 's';
+    $('clockLabel').textContent = (st.isOvertime ? '⚡加时 ' : '') + frame.t.toFixed(1) + 's / ' + (h.durationSec || 0).toFixed(1) + 's';
+    $('metaSeed').textContent = 'Seed #' + (h.seed || 0) + ' · ' + (st.isOvertime ? '⚡加时 ' : '') + (st.activeCols || h.cols || 9) + '×' + (st.activeRows || h.rows || 9);
     const baseMap = Object.fromEntries((BUNDLE.standings || []).map(s => [s.seatId, s.totalScore]));
     const ranked = EX.computeLiveStandings(h, frame, st.killFeed, baseMap, st.sortMode);
     const wMeta = window.ArenaRenderer?.WEAPON_META || {};
@@ -1015,13 +1044,18 @@
     const f = EX.unpackPackFrame(st.pack, clamped, st.unpacked);
     if (!f) return;
     st.sfxCursor = 0; st.eventCursor = 0; st.wallSnapCursor = 0;
-    st.activeWalls = st.pack.header?.walls || null; st.wallVer = 0;
+    st.activeWalls = st.pack.header?.walls || null;
+    st.activeBoard = st.pack.header?.board || null;
+    st.activeCols = st.pack.header?.cols || 9;
+    st.activeRows = st.pack.header?.rows || 9;
+    st.isOvertime = false;
+    st.wallVer = 0;
     st.killFeed = []; st.feedEvents = [];
     window.ArenaRenderer?.resetEffects(st.header);
     processAtTime(f.t, true);
     st.anchorFrame = clamped;
     st.anchorMs = performance.now();
-    const dec = { ...f, activeWalls: st.activeWalls, wallVer: st.wallVer };
+    const dec = { ...f, activeWalls: st.activeWalls, activeBoard: st.activeBoard, activeCols: st.activeCols, activeRows: st.activeRows, isOvertime: st.isOvertime, wallVer: st.wallVer };
     window.renderArenaCanvas($('arenaCanvas'), st.header, dec, 1 / 60);
     renderTelemetry(dec);
     $('scrubber').max = String(maxIdx);
@@ -1048,7 +1082,7 @@
       const interp = EX.interpolatePackFrame(f0, f1, clamped - i0, fps, window.ArenaRenderer?.getXRay());
       if (interp) {
         processAtTime(interp.t, false);
-        const dec = { ...interp, activeWalls: st.activeWalls, wallVer: st.wallVer };
+        const dec = { ...interp, activeWalls: st.activeWalls, activeBoard: st.activeBoard, activeCols: st.activeCols, activeRows: st.activeRows, isOvertime: st.isOvertime, wallVer: st.wallVer };
         window.renderArenaCanvas($('arenaCanvas'), st.header, dec, dt);
         renderTelemetry(dec);
         $('scrubber').max = String(maxIdx);
@@ -1072,7 +1106,12 @@
     st.header = pack.header;
     st.unpacked = new Array(pack.frames.length);
     st.sfxCursor = 0; st.eventCursor = 0; st.wallSnapCursor = 0;
-    st.activeWalls = pack.header?.walls || null; st.wallVer = 0;
+    st.activeWalls = pack.header?.walls || null;
+    st.activeBoard = pack.header?.board || null;
+    st.activeCols = pack.header?.cols || 9;
+    st.activeRows = pack.header?.rows || 9;
+    st.isOvertime = false;
+    st.wallVer = 0;
     st.killFeed = []; st.feedEvents = [];
     $('feedList').innerHTML = '<div class="muted small">战况初始化...</div>';
     $('metaSeed').textContent = 'Seed #' + (pack.header?.seed || 0) + ' · ' + (pack.header?.cols || 9) + '×' + (pack.header?.rows || 9);

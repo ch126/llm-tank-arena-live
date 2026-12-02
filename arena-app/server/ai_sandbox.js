@@ -203,7 +203,7 @@ function buildDynamicObsPayload(obs) {
   };
 }
 
-function createSandboxedAI(code, slotId, seed = 1001) {
+function createSandboxedAI(code, slotId, seed = 1001, opts = {}) {
   const scan = staticSafetyScan(code);
   if (!scan.ok) {
     throw new Error(scan.error);
@@ -243,8 +243,9 @@ function createSandboxedAI(code, slotId, seed = 1001) {
     errorSamples: [],
     lastError: null,
   };
+  const priorTimeouts = Math.max(0, Number(opts?.initialTimeouts) || 0);
   let cooldownSkip = 0;
-  let circuitTripped = false;
+  let circuitTripped = priorTimeouts >= 40;
 
   function recordError(phase, err) {
     metrics.errors += 1;
@@ -252,12 +253,13 @@ function createSandboxedAI(code, slotId, seed = 1001) {
     const isTimeout = /timed out/i.test(msg);
     if (isTimeout) {
       metrics.timeouts += 1;
-      if (metrics.timeouts >= 40) {
+      const totalTimeouts = priorTimeouts + metrics.timeouts;
+      if (totalTimeouts >= 40) {
         circuitTripped = true;
         metrics.lastError = '本局累计触发 40 次单帧超时，已触发算力熔断保护（余下帧静止）';
-      } else if (metrics.timeouts >= 15) {
+      } else if (totalTimeouts >= 15) {
         cooldownSkip = 3;
-      } else if (metrics.timeouts >= 5) {
+      } else if (totalTimeouts >= 5) {
         cooldownSkip = 1;
       }
     }
@@ -278,7 +280,11 @@ function createSandboxedAI(code, slotId, seed = 1001) {
     init(info) {
       lastStaticSig = '';
       cooldownSkip = 0;
-      circuitTripped = false;
+      circuitTripped = priorTimeouts >= 40;
+      if (circuitTripped) {
+        metrics.lastError = '本局累计触发 40 次单帧超时，已触发算力熔断保护（余下帧静止）';
+        return;
+      }
       try {
         bridge.setInitInfo(info.id, info.mode, info.round);
         initScript.runInContext(context, { timeout: INIT_TIMEOUT_MS });
@@ -296,9 +302,10 @@ function createSandboxedAI(code, slotId, seed = 1001) {
       }
       const t0 = performance.now();
       let mask = 0;
-      const frameBudget = metrics.ticks < 5
+      const totalTimeouts = priorTimeouts + metrics.timeouts;
+      const frameBudget = (metrics.ticks < 5 && priorTimeouts === 0)
         ? FIRST_ACT_TIMEOUT_MS
-        : (metrics.timeouts >= 15 ? 25 : ACT_TIMEOUT_MS);
+        : (totalTimeouts >= 15 ? 25 : ACT_TIMEOUT_MS);
       try {
         const sig = `${obs.cols}x${obs.rows}:${obs.walls.length}:${obs.board.x0}:${obs.board.y0}`;
         if (sig !== lastStaticSig) {

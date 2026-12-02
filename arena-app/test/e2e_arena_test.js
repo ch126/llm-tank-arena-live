@@ -143,6 +143,29 @@ async function run() {
   assert.ok(gSlow.playerStats[1].timeouts >= 40 || gSlow.standings.find(s => s.seatId === 1).deaths >= 1);
   console.log(`   [OK] Runtime timeout circuit breaker bounded slow bot in ${slowElapsedMs.toFixed(0)}ms (timeouts=${gSlow.playerStats[1].timeouts})`);
 
+  // Verify Sudden-Death Overtime on tie: pacifist non-firing bots enter compressed 5x5 overtime with pre-spawned powerups
+  const pacifistBot = `TT.registerAI('pacifist', { act() { return { up: false, down: false, left: false, right: true, fire: false }; } });`;
+  const gOt = runGame({
+    seed: 999,
+    roundNo: 1,
+    gameNo: 1,
+    maxGameSec: 2,
+    overtimeOn: true,
+    overtimeMaxSec: 3,
+    players: [
+      { seatId: 1, tankName: 'PacA', baseModel: 'Test', version: 0, code: pacifistBot },
+      { seatId: 2, tankName: 'PacB', baseModel: 'Test', version: 0, code: pacifistBot },
+    ],
+  });
+  assert.ok(gOt.overtime, 'Tie at maxGameSec must trigger sudden-death overtime');
+  assert.strictEqual(gOt.overtime.cols, 5);
+  assert.strictEqual(gOt.overtime.rows, 5);
+  assert.ok(gOt.wallSnapshots.some(w => w.isOvertime && w.board && w.cols === 5 && w.rows === 5), 'Overtime must emit wallSnapshot with board & isOvertime');
+  assert.ok(gOt.matchEvents.some(e => e.type === 'overtime' && e.cols === 5 && e.rows === 5), 'Overtime event must be recorded');
+  const otStartIdx = gOt.frames.findIndex(f => f.t >= gOt.overtime.startSec);
+  assert.ok(otStartIdx >= 0 && gOt.frames[otStartIdx].powerups.length >= 1, 'Overtime must pre-spawn lethal powerups immediately');
+  console.log(`   [OK] Sudden-death Overtime verified (${gOt.cols}x${gOt.rows} -> ${gOt.overtime.cols}x${gOt.overtime.rows}, ${gOt.durationSec}s, powerups=${gOt.frames[otStartIdx].powerups.length})`);
+
   console.log('4) Testing full HTTP + WS 4-round server tournament & public endpoints...');
   const { server, wss, manager } = createArenaServer();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -234,6 +257,18 @@ async function run() {
       body: JSON.stringify({ nickname: 'CrashBot' }),
     });
     const tok4 = j4.data.token;
+
+    // Host selects custom map size 7x7; non-host rejected (400)
+    assert.strictEqual((await reqJson(baseUrl, `/api/rooms/${code}/map-size`, {
+      method: 'POST',
+      body: JSON.stringify({ token: tok2, mapSize: '7x7' }),
+    })).status, 400, 'Non-host must not be allowed to change map size');
+    const mapRes = await reqJson(baseUrl, `/api/rooms/${code}/map-size`, {
+      method: 'POST',
+      body: JSON.stringify({ token: tok1, mapSize: '7x7' }),
+    });
+    assert.strictEqual(mapRes.status, 200);
+    assert.deepStrictEqual(mapRes.data.effective, { cols: 7, rows: 7 });
 
     const botStarter = `TT.registerAI('claude', {
       act(obs) {
@@ -547,7 +582,7 @@ async function run() {
     const sp1Ws = await connectWsClient(roomA, sp1Tok);
     const sp2Ws = await connectWsClient(roomA, sp2Tok);
 
-    const specEvents = { init: 0, sync: 0, frames: 0, end: 0, roundDone: 0, hasPriorAndLive: false };
+    const specEvents = { init: 0, sync: 0, intro: 0, frames: 0, end: 0, roundDone: 0, hasPriorAndLive: false };
     const sp1ClosePromise = new Promise(resolve => sp1Ws.once('close', code => resolve(code)));
     const specRoundDone = new Promise(resolve => {
       sp1Ws.on('message', raw => {
@@ -555,6 +590,7 @@ async function run() {
         if (m.type === 'game_init') {
           specEvents.init++;
           if (m.sync && m.sync.liveUrl) specEvents.sync++;
+          if (m.introPack && Array.isArray(m.introPack.frames) && m.introPack.frames.length > 0) specEvents.intro++;
           if (m.data && typeof m.data.roundWeight === 'number' && m.data.priorScores) specEvents.hasPriorAndLive = true;
         }
         else if (m.type === 'game_frame') specEvents.frames++;
@@ -575,7 +611,7 @@ async function run() {
       body: JSON.stringify({ token: hTokA }),
     })).status, 200);
     await specRoundDone;
-    assert.ok(specEvents.init >= 1 && specEvents.sync >= 1 && specEvents.frames >= 1 && specEvents.end >= 1 && specEvents.roundDone === 1 && specEvents.hasPriorAndLive, 'Spectator must receive full live events, sync, priorScores, and liveStandings');
+    assert.ok(specEvents.init >= 1 && specEvents.sync >= 1 && specEvents.intro >= 1 && specEvents.frames >= 1 && specEvents.end >= 1 && specEvents.roundDone === 1 && specEvents.hasPriorAndLive, 'Spectator must receive full live events, introPack, sync, priorScores, and liveStandings');
     const spReplay = await reqJson(base3, `/api/rooms/${roomA}/replay?round=1&game=1`);
     assert.strictEqual(spReplay.status, 200);
     assert.ok(spReplay.data.frames.length > 0 && spReplay.data.header.players.length === 2);
@@ -890,6 +926,10 @@ async function run() {
     'resultsRoundBreakdownBox',
     'resultsRoundTabs',
     'resultsRoundBody',
+    'hostMapControls',
+    'selHostMapSize',
+    'createOvertime',
+    'xrayHudBar',
     'btnExportLobbyReplayHtml',
     'btnExportFinalReplayHtml',
     'btnExportReplayVideo',
@@ -911,6 +951,7 @@ async function run() {
   }
   assert.ok(!indexHtmlSrc.includes('经典白底'), 'Classic theme button should be removed');
   const arenaCanvasSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'arena_canvas.js'), 'utf8');
+  assert.ok(!arenaCanvasSrc.includes('MIN CLEARANCE:'), 'In-canvas X-Ray overlay box should be moved off-canvas');
   const replayExporterSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'replay_exporter.js'), 'utf8');
   const appJsSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
   new vm.Script(arenaCanvasSrc, { filename: 'arena_canvas.js' });
@@ -983,9 +1024,13 @@ async function run() {
     assert.strictEqual(rCtx.window.ArenaRenderer.getXRay(), xrayFlag);
     rCtx.window.ArenaRenderer.spawnBurst(400, 300, '#fbbf24', true);
     rCtx.window.ArenaRenderer.render(testCanvas, testHeader, testFrame, 1 / 60);
+    const sum = rCtx.window.ArenaRenderer.getXRaySummary();
+    assert.strictEqual(sum.enabled, xrayFlag);
+    if (xrayFlag) assert.ok(sum.tankName && typeof sum.minPx === 'number', 'X-Ray summary must populate off-canvas HUD metrics');
   }
   rCtx.window.ArenaRenderer.pinXRayAtCanvas(testCanvas, testHeader, testFrame, 200, 200);
   rCtx.window.ArenaRenderer.setXRay(false);
+  assert.strictEqual(rCtx.window.ArenaRenderer.getXRaySummary().enabled, false);
 
   // Verify fixed-size offscreen export canvas preservation & 1280x720 composite draw
   const fixedCanvas = {

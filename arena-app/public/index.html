@@ -61,6 +61,10 @@
               开启阶梯翻盘权重（1.0→1.1→1.25→1.5×）
             </label>
           </div>
+          <label class="checkbox-row">
+            <input id="createOvertime" type="checkbox" checked />
+            开启平局高爆加时赛（120s 未分胜负自动缩圈 45s 决胜）
+          </label>
           <label class="checkbox-row consent-row">
             <input id="createShareSource" type="checkbox" />
             我同意在全 4 轮赛后总结算时公开我的各版本源码（不勾选则赛后严格保密）
@@ -111,6 +115,18 @@
             <span id="capDisplay">4 席</span>
             <button id="btnCapPlus" class="btn-xs" title="扩容席位（不限上限）">+ 扩容</button>
           </div>
+          <label id="hostMapControls" class="map-controls hidden">
+            <span>地形</span>
+            <select id="selHostMapSize">
+              <option value="auto">按人数自适应</option>
+              <option value="5x5">微型 5×5（高爆发）</option>
+              <option value="7x7">紧凑 7×7（快节奏）</option>
+              <option value="9x5">宽屏 9×5</option>
+              <option value="9x9">经典 9×9</option>
+              <option value="11x9">中型 11×9</option>
+              <option value="13x11">大型 13×11</option>
+            </select>
+          </label>
           <button id="btnStartRound" class="btn-primary hidden">开始第 1 轮战斗（10 局）</button>
         </div>
       </div>
@@ -234,6 +250,7 @@
 
       <div class="match-grid">
         <div class="canvas-wrap card">
+          <div id="xrayHudBar" class="xray-hud-bar hidden"></div>
           <canvas id="arenaCanvas" width="900" height="760"></canvas>
           <div id="replayScrubBar" class="replay-scrub-bar hidden">
             <button type="button" id="btnReplayPlayPause" class="btn-xs">⏸ 暂停</button>

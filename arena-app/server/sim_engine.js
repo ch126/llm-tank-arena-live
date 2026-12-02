@@ -24,6 +24,15 @@ const MAX_GAME_SEC = 120.0;
 const SIM_DT = 1 / 60;
 const r1 = v => Math.round(v * 10) / 10;
 
+const MAP_PRESETS = {
+  '5x5': { cols: 5, rows: 5, label: '微型 5×5（高爆发）' },
+  '7x7': { cols: 7, rows: 7, label: '紧凑 7×7（快节奏）' },
+  '9x5': { cols: 9, rows: 5, label: '宽屏 9×5' },
+  '9x9': { cols: 9, rows: 9, label: '经典 9×9' },
+  '11x9': { cols: 11, rows: 9, label: '中型 11×9' },
+  '13x11': { cols: 13, rows: 11, label: '大型 13×11' },
+};
+
 function chooseBoardSize(playerCount) {
   if (playerCount <= 6) return { cols: 9, rows: 9 };
   if (playerCount <= 9) return { cols: 11, rows: 9 };
@@ -32,6 +41,21 @@ function chooseBoardSize(playerCount) {
     cols: Math.ceil(Math.sqrt(playerCount * 12)),
     rows: Math.ceil(Math.sqrt(playerCount * 9)),
   };
+}
+
+function resolveBoardSize(playerCount, mapSize = 'auto') {
+  const preset = mapSize && MAP_PRESETS[mapSize];
+  if (preset && preset.cols * preset.rows >= playerCount) {
+    return { cols: preset.cols, rows: preset.rows };
+  }
+  return chooseBoardSize(playerCount);
+}
+
+function chooseOvertimeBoardSize(survivorCount) {
+  if (survivorCount <= 3) return { cols: 5, rows: 5 };
+  if (survivorCount <= 6) return { cols: 6, rows: 5 };
+  if (survivorCount <= 9) return { cols: 7, rows: 6 };
+  return { cols: 8, rows: 6 };
 }
 
 function generateDynamicColors(count) {
@@ -135,7 +159,7 @@ function computeDangerIndex(tank, bullets, time) {
   };
 }
 
-function buildPatchedEngineSource(playerCount, cols, rows) {
+function buildPatchedEngineSource(playerCount, cols, rows, opts = {}) {
   const nMax = Math.max(9, playerCount);
   const colors = generateDynamicColors(nMax);
   const slotsArr = Array.from({ length: nMax }, (_, i) => i + 1);
@@ -179,6 +203,16 @@ function applyLayout(wide) {
     /const PCELL = 15, PN = Math\.ceil\(10 \* TILE \/ PCELL\);/,
     `const PCELL = 15, PN = ${dynPN};`
   );
+  if (opts.overtime) {
+    src = src.replace(
+      /const share = 0\.03 \+ rnd\(\) \* 0\.08, inner = \[\];/,
+      'const share = 0.35 + rnd() * 0.15, inner = [];'
+    );
+    src = src.replace(
+      /if \(R\.powerupT >= 12\) \{ R\.powerupT -= 12; if \(R\.powerups\.length <= 2\) spawnPowerup\(\); \}/,
+      'if (R.powerupT >= 4) { R.powerupT -= 4; if (R.powerups.length <= 4) spawnPowerup(); }'
+    );
+  }
   src = src.replace(
     /get MAX_PLAYERS\(\) \{ return MAX_PLAYERS; \},/,
     `setBoardSize,\n  get MAX_PLAYERS() { return MAX_PLAYERS; },`
@@ -186,7 +220,7 @@ function applyLayout(wide) {
   return src;
 }
 
-function createIsolatedEngine(playerCount, cols, rows, seed) {
+function createIsolatedEngine(playerCount, cols, rows, seed, opts = {}) {
   const fakeCtx = new Proxy(
     {},
     {
@@ -194,7 +228,7 @@ function createIsolatedEngine(playerCount, cols, rows, seed) {
       set: (t, k, v) => { t[k] = v; return true; },
     }
   );
-  const patchedSource = buildPatchedEngineSource(playerCount, cols, rows);
+  const patchedSource = buildPatchedEngineSource(playerCount, cols, rows, opts);
   const rng = mulberry32(seed);
 
   let TT;
@@ -258,84 +292,37 @@ function createIsolatedEngine(playerCount, cols, rows, seed) {
   return TT;
 }
 
-function runGame(params, hooks = {}) {
-  const {
-    seed,
-    roundNo,
-    gameNo,
-    powerupsOn = true,
-    roundWeight = 1.0,
-    maxGameSec = MAX_GAME_SEC,
-    players, // [{ seatId, tankName, baseModel, version, code }]
-  } = params;
+const mapWall = w => ({ x0: r1(w.x0), y0: r1(w.y0), x1: r1(w.x1), y1: r1(w.y1) });
 
-  const count = players.length;
-  const { cols, rows } = chooseBoardSize(count);
-  const TT = createIsolatedEngine(count, cols, rows, seed);
-  const G = TT.G;
-
-  G.wide = false;
-  G.powerupsOn = !!powerupsOn;
-  G.matchRounds = 1;
-  G.roundNo = roundNo - 1;
-  G.teams = null;
-  G.lives = Object.fromEntries(players.map((_, idx) => [idx + 1, 1]));
-
-  // Compile each player's sandboxed AI before choosing mode
-  const sandboxedList = players.map((p, idx) => {
-    const slotId = idx + 1;
-    const ai = createSandboxedAI(p.code, slotId, seed + roundNo * 131 + gameNo * 37);
-    const key = `slot_${slotId}`;
-    TT.registerAI(key, {
-      thinkEvery: ai.thinkEvery,
-      init(info) { ai.init(info); },
-      act(obs) { return ai.act(obs); },
-    });
-    return { seatId: p.seatId, slotId, key, player: p, ai };
-  });
-
-  TT.chooseMode(count);
-  for (const item of sandboxedList) {
-    TT.setController(item.slotId, item.key);
-    G.names[item.slotId] = item.player.tankName || `Seat-${item.seatId}`;
-  }
-
-  // Override G.colors to clear distinct colors (avoiding duplicate model colors when multiple users pick same baseModel)
-  const dynColors = generateDynamicColors(count);
-  for (const item of sandboxedList) {
-    G.colors[item.slotId] = [...dynColors[item.slotId]];
-  }
-
-  TT.startRound();
+function runSimulationPhase({
+  TT,
+  activeList,
+  allSeats,
+  seatColors,
+  baseKillsBySeat,
+  timeOffset,
+  maxTicks,
+  postEndTicks,
+  isOvertime,
+  cols,
+  rows,
+  roundNo,
+  gameNo,
+  progressTotalSec,
+  hooks,
+  accum,
+}) {
   const R = TT.R;
-  const maxTicks = Math.round(maxGameSec * 60);
-  const mapWall = w => ({ x0: r1(w.x0), y0: r1(w.y0), x1: r1(w.x1), y1: r1(w.y1) });
-  const initialWalls = R.walls.rects.map(mapWall);
+  const slotToSeat = new Map(activeList.map(it => [it.slotId, it.seatId]));
   let prevWallsLen = R.walls.rects.length;
-  const wallSnapshots = [];
-
-  const slotToSeat = new Map(sandboxedList.map(it => [it.slotId, it.seatId]));
-  const survivalTime = new Map(sandboxedList.map(it => [it.slotId, 0]));
-  const deathTime = new Map();
-  const suicides = new Map(sandboxedList.map(it => [it.slotId, 0]));
-  const preDeathBuf = new Map(sandboxedList.map(it => [it.slotId, []]));
-  const preDeathSlices = {};
-  const capturedKillFeed = [];
-  const matchEvents = [];
-  const grazeCandidates = [];
-  let seenFeedCount = 0;
-
-  const frames = [];
-  const sfxEvents = [];
   const prevFirePresses = new Map();
   const prevWeapons = new Map();
   const lastShotSfxT = new Map();
   let lastWallBreakerSeat = 0;
   let prevRaysCount = 0;
-  let prevAliveCount = count;
+  let prevAliveCount = activeList.length;
   let clutchFired = false;
   let winPointEmitted = false;
-  const postEndTicks = 90; // 1.5s post-round hold
   let endedTick = -1;
   let timedOut = false;
 
@@ -351,20 +338,21 @@ function runGame(params, hooks = {}) {
       hooks.onProgress({
         roundNo,
         gameNo,
-        simSec: Number(R.time.toFixed(1)),
-        maxGameSec,
+        simSec: Number((timeOffset + R.time).toFixed(1)),
+        maxGameSec: progressTotalSec,
         tick,
+        isOvertime,
       });
     }
 
-    const evTime = Number(R.time.toFixed(2));
+    const evTime = Number((timeOffset + R.time).toFixed(2));
     for (const t of R.tanks) {
       const sId = slotToSeat.get(t.id) || t.id;
       const curWpn = t.anim || 'Default';
       const prevWpn = prevWeapons.get(t.id) || 'Default';
       if (t.alive && curWpn !== 'Default' && curWpn !== prevWpn) {
-        sfxEvents.push([evTime, 'pickup', r1(t.x), r1(t.y), sId]);
-        matchEvents.push({ t: evTime, type: 'pickup', seatId: sId, weapon: curWpn });
+        accum.sfxEvents.push([evTime, 'pickup', r1(t.x), r1(t.y), sId]);
+        accum.matchEvents.push({ t: evTime, type: 'pickup', seatId: sId, weapon: curWpn });
       }
       if (prevWpn === 'WallBreaker' && curWpn === 'Default') {
         lastWallBreakerSeat = sId;
@@ -381,7 +369,7 @@ function runGame(params, hooks = {}) {
         else if (curWpn === 'DeathRay') kind = 'ray';
         const lastS = lastShotSfxT.get(t.id) ?? -1;
         if (kind !== 'shot' || R.time - lastS >= 0.08) {
-          sfxEvents.push([evTime, kind, r1(t.x), r1(t.y), sId]);
+          accum.sfxEvents.push([evTime, kind, r1(t.x), r1(t.y), sId]);
           if (kind === 'shot') lastShotSfxT.set(t.id, R.time);
         }
       }
@@ -390,28 +378,34 @@ function runGame(params, hooks = {}) {
 
     if (R.walls.rects.length !== prevWallsLen) {
       prevWallsLen = R.walls.rects.length;
-      wallSnapshots.push({ t: evTime, walls: R.walls.rects.map(mapWall) });
-      matchEvents.push({ t: evTime, type: 'wallbreak', seatId: lastWallBreakerSeat || 0 });
+      const snap = { t: evTime, walls: R.walls.rects.map(mapWall) };
+      if (isOvertime) {
+        snap.board = { ...TT.INNER };
+        snap.cols = cols;
+        snap.rows = rows;
+        snap.isOvertime = true;
+      }
+      accum.wallSnapshots.push(snap);
+      accum.matchEvents.push({ t: evTime, type: 'wallbreak', seatId: lastWallBreakerSeat || 0 });
     }
 
     if (R.rays.length > 0 && prevRaysCount === 0) {
       const r0 = R.rays[0];
-      sfxEvents.push([evTime, 'ray', r1(r0.x), r1(r0.y), slotToSeat.get(r0.owner) || 0]);
+      accum.sfxEvents.push([evTime, 'ray', r1(r0.x), r1(r0.y), slotToSeat.get(r0.owner) || 0]);
     }
     prevRaysCount = R.rays.length;
 
-    // Sync kill feed deltas
-    while (R.feed && seenFeedCount < R.feed.length) {
-      const ev = R.feed[seenFeedCount++];
+    while (R.feed && accum.seenFeedCount < R.feed.length) {
+      const ev = R.feed[accum.seenFeedCount++];
       const vSeat = slotToSeat.get(ev.victim) || ev.victim;
       const kSeat = ev.killer ? (slotToSeat.get(ev.killer) || ev.killer) : 0;
       const vTank = R.tanks[ev.victim - 1];
-      const killT = Number(ev.t.toFixed(2));
-      deathTime.set(ev.victim, killT);
+      const killT = Number((timeOffset + ev.t).toFixed(2));
+      accum.deathTime.set(vSeat, killT);
       if (ev.self) {
-        suicides.set(ev.victim, (suicides.get(ev.victim) || 0) + 1);
+        accum.suicides.set(vSeat, (accum.suicides.get(vSeat) || 0) + 1);
       }
-      sfxEvents.push([killT, 'boom', vTank ? r1(vTank.x) : 0, vTank ? r1(vTank.y) : 0, vSeat]);
+      accum.sfxEvents.push([killT, 'boom', vTank ? r1(vTank.x) : 0, vTank ? r1(vTank.y) : 0, vSeat]);
       const killEntry = {
         t: killT,
         victim: vSeat,
@@ -419,17 +413,17 @@ function runGame(params, hooks = {}) {
         how: ev.how,
         self: !!ev.self,
       };
-      capturedKillFeed.push(killEntry);
-      matchEvents.push({ type: 'kill', ...killEntry });
-      if (!preDeathSlices[vSeat]) {
-        preDeathSlices[vSeat] = [...(preDeathBuf.get(ev.victim) || [])];
+      accum.capturedKillFeed.push(killEntry);
+      accum.matchEvents.push({ type: 'kill', ...killEntry });
+      if (!accum.preDeathSlices[vSeat]) {
+        accum.preDeathSlices[vSeat] = [...(accum.preDeathBuf.get(vSeat) || [])];
       }
     }
 
     const aliveNow = R.tanks.filter(t => t.alive);
-    if (!clutchFired && count >= 4 && prevAliveCount > 2 && aliveNow.length === 2) {
+    if (!clutchFired && activeList.length >= 4 && prevAliveCount > 2 && aliveNow.length === 2) {
       clutchFired = true;
-      matchEvents.push({
+      accum.matchEvents.push({
         t: evTime,
         type: 'clutch',
         survivors: aliveNow.map(t => slotToSeat.get(t.id) || t.id),
@@ -439,35 +433,36 @@ function runGame(params, hooks = {}) {
 
     if (R.ending && !winPointEmitted && R.winner) {
       winPointEmitted = true;
-      sfxEvents.push([evTime, 'point', 0, 0, slotToSeat.get(R.winner) || 0]);
+      accum.sfxEvents.push([evTime, 'point', 0, 0, slotToSeat.get(R.winner) || 0]);
     }
 
     for (const t of R.tanks) {
+      const sId = slotToSeat.get(t.id);
       if (t.alive && !R.ending) {
-        survivalTime.set(t.id, R.time);
+        accum.survivalTime.set(sId, timeOffset + R.time);
       }
     }
 
-    // Record pre-death slice at 15Hz (every 4 ticks) and playback frames at 30fps (every 2 ticks)
     const needSlice = !R.ending && tick % 4 === 0;
     const needFrame = tick % 2 === 0;
     if (needSlice || needFrame) {
-      const tankStates = R.tanks.map(t => {
-        const seatId = slotToSeat.get(t.id);
+      const activeBySeat = new Map();
+      for (const item of activeList) {
+        const t = R.tanks[item.slotId - 1];
+        const seatId = item.seatId;
         const ctrl = t.ctrl;
         const dInfo = t.alive
           ? computeDangerIndex(t, R.bullets, R.time)
           : { danger: 0, minPx: 99, rawMinPx: 999, threats130: 0 };
         if (!R.ending && t.alive && dInfo.rawMinPx >= 0 && dInfo.rawMinPx < 2.6) {
-          grazeCandidates.push({
+          accum.grazeCandidates.push({
             t: evTime,
-            slotId: t.id,
             seatId,
             minPx: dInfo.minPx,
           });
         }
         if (needSlice && t.alive) {
-          const buf = preDeathBuf.get(t.id);
+          const buf = accum.preDeathBuf.get(seatId);
           const nearbyBullets = [];
           for (const b of R.bullets) {
             if (b.dead) continue;
@@ -493,9 +488,9 @@ function runGame(params, hooks = {}) {
           });
           if (buf.length > 45) buf.shift();
         }
-        return {
+        activeBySeat.set(seatId, {
           seatId,
-          slotId: t.id,
+          slotId: item.slotId,
           x: r1(t.x),
           y: r1(t.y),
           a: r1(t.a),
@@ -503,18 +498,33 @@ function runGame(params, hooks = {}) {
           weapon: t.anim,
           frame: t.frame || 0,
           danger: dInfo.danger,
-          kills: R.kills[t.id] || 0,
+          kills: (baseKillsBySeat.get(seatId) || 0) + (R.kills[t.id] || 0),
           keys: ctrl ? encodeKeys(ctrl.cur) : 0,
           speed: Math.round(t.s || 0),
           minPx: dInfo.minPx,
-        };
-      });
+        });
+      }
 
       if (needFrame) {
+        const tankStates = allSeats.map(seatId => activeBySeat.get(seatId) || {
+          seatId,
+          slotId: 0,
+          x: 0,
+          y: 0,
+          a: 0,
+          alive: 0,
+          weapon: 'Default',
+          frame: 0,
+          danger: 0,
+          kills: baseKillsBySeat.get(seatId) || 0,
+          keys: 0,
+          speed: 0,
+          minPx: 99,
+        });
         const wbLines = Object.values(R.wbLines || {})
           .filter(Boolean)
           .map(seg => [r1(seg[0]), r1(seg[1]), r1(seg[2]), r1(seg[3])]);
-        frames.push({
+        accum.frames.push({
           t: evTime,
           tanks: tankStates,
           bullets: R.bullets.map(b => [r1(b.x), r1(b.y), r1(b.r), b.kind === 'large' ? 2 : b.kind === 'small' ? 1 : 0, slotToSeat.get(b.owner) || 0, b.bounces || 0]),
@@ -535,9 +545,201 @@ function runGame(params, hooks = {}) {
     }
   }
 
+  return { timedOut, phaseEndSec: Number((R.endTime != null ? R.endTime : R.time).toFixed(2)) };
+}
+
+function setupPlayersOnEngine(TT, playersList, seedBase, dynColors, roundNo, gameNo, powerupsOn, priorTimeoutsBySeat = null) {
+  const count = playersList.length;
+  const G = TT.G;
+  G.wide = false;
+  G.powerupsOn = !!powerupsOn;
+  G.matchRounds = 1;
+  G.roundNo = roundNo - 1;
+  G.teams = null;
+  G.lives = Object.fromEntries(playersList.map((_, idx) => [idx + 1, 1]));
+
+  const list = playersList.map((p, idx) => {
+    const slotId = idx + 1;
+    const ai = createSandboxedAI(
+      p.code,
+      slotId,
+      seedBase + roundNo * 131 + gameNo * 37,
+      { initialTimeouts: priorTimeoutsBySeat ? (priorTimeoutsBySeat.get(p.seatId) || 0) : 0 }
+    );
+    const key = `slot_${slotId}`;
+    TT.registerAI(key, {
+      thinkEvery: ai.thinkEvery,
+      init(info) { ai.init(info); },
+      act(obs) { return ai.act(obs); },
+    });
+    return { seatId: p.seatId, slotId, key, player: p, ai };
+  });
+
+  TT.chooseMode(count);
+  for (const item of list) {
+    TT.setController(item.slotId, item.key);
+    G.names[item.slotId] = item.player.tankName || `Seat-${item.seatId}`;
+    G.colors[item.slotId] = [...(dynColors[item.seatId] || [80, 80, 80])];
+  }
+  return list;
+}
+
+function runGame(params, hooks = {}) {
+  const {
+    seed,
+    roundNo,
+    gameNo,
+    powerupsOn = true,
+    roundWeight = 1.0,
+    maxGameSec = MAX_GAME_SEC,
+    mapSize = 'auto',
+    overtimeOn = true,
+    overtimeMaxSec: rawOvertimeMaxSec,
+    players, // [{ seatId, tankName, baseModel, version, code }]
+  } = params;
+  const overtimeMaxSec = rawOvertimeMaxSec != null
+    ? rawOvertimeMaxSec
+    : (maxGameSec >= 30 ? 45 : Math.max(3, Math.round(maxGameSec)));
+
+  const count = players.length;
+  const { cols, rows } = resolveBoardSize(count, mapSize);
+  const rawDynColors = generateDynamicColors(count);
+  const seatColors = Object.fromEntries(players.map((p, i) => [p.seatId, rawDynColors[i + 1]]));
+
+  const TT = createIsolatedEngine(count, cols, rows, seed);
+  const sandboxedList = setupPlayersOnEngine(TT, players, seed, seatColors, roundNo, gameNo, powerupsOn);
+  TT.startRound();
+
+  const initialWalls = TT.R.walls.rects.map(mapWall);
+  const allSeats = players.map(p => p.seatId);
+  const accum = {
+    survivalTime: new Map(allSeats.map(s => [s, 0])),
+    deathTime: new Map(),
+    suicides: new Map(allSeats.map(s => [s, 0])),
+    preDeathBuf: new Map(allSeats.map(s => [s, []])),
+    preDeathSlices: {},
+    capturedKillFeed: [],
+    matchEvents: [],
+    grazeCandidates: [],
+    sfxEvents: [],
+    wallSnapshots: [],
+    frames: [],
+    seenFeedCount: 0,
+  };
+
+  const regPhase = runSimulationPhase({
+    TT,
+    activeList: sandboxedList,
+    allSeats,
+    seatColors,
+    baseKillsBySeat: new Map(allSeats.map(s => [s, 0])),
+    timeOffset: 0,
+    maxTicks: Math.round(maxGameSec * 60),
+    postEndTicks: 90,
+    isOvertime: false,
+    cols,
+    rows,
+    roundNo,
+    gameNo,
+    progressTotalSec: maxGameSec,
+    hooks,
+    accum,
+  });
+
+  const baseKillsBySeat = new Map(sandboxedList.map(it => [it.seatId, TT.R.kills[it.slotId] || 0]));
+  const aliveFinal = new Map(sandboxedList.map(it => [it.seatId, TT.R.tanks[it.slotId - 1].alive]));
+  const otStatsBySeat = new Map();
+  let finalTimedOut = regPhase.timedOut;
+  let gameDurationSec = Number(Math.min(maxGameSec, regPhase.phaseEndSec).toFixed(2));
+  let overtimeMeta = null;
+
+  if (regPhase.timedOut && overtimeOn) {
+    const survivors = sandboxedList.filter(it => TT.R.tanks[it.slotId - 1].alive);
+    if (survivors.length >= 2) {
+      const otStartSec = Number(Math.min(maxGameSec, TT.R.time).toFixed(2));
+      const { cols: otCols, rows: otRows } = chooseOvertimeBoardSize(survivors.length);
+      const otTT = createIsolatedEngine(survivors.length, otCols, otRows, seed + 7919, { overtime: true });
+      const priorTimeoutsBySeat = new Map(survivors.map(s => [s.seatId, s.ai.metrics.timeouts || 0]));
+      const otSandboxed = setupPlayersOnEngine(
+        otTT,
+        survivors.map(s => s.player),
+        seed + 7919,
+        seatColors,
+        roundNo,
+        gameNo,
+        powerupsOn,
+        priorTimeoutsBySeat
+      );
+      otTT.startRound();
+      if (powerupsOn) {
+        otTT.spawnPowerup();
+        otTT.spawnPowerup();
+      }
+      const otInitialWalls = otTT.R.walls.rects.map(mapWall);
+      const otBoard = { ...otTT.INNER };
+      overtimeMeta = {
+        startSec: otStartSec,
+        cols: otCols,
+        rows: otRows,
+        board: otBoard,
+        walls: otInitialWalls,
+        maxSec: overtimeMaxSec,
+        survivors: survivors.map(s => s.seatId),
+      };
+      accum.wallSnapshots.push({
+        t: otStartSec,
+        walls: otInitialWalls,
+        board: otBoard,
+        cols: otCols,
+        rows: otRows,
+        isOvertime: true,
+      });
+      accum.matchEvents.push({
+        t: otStartSec,
+        type: 'overtime',
+        cols: otCols,
+        rows: otRows,
+        survivors: survivors.map(s => s.seatId),
+      });
+      accum.sfxEvents.push([otStartSec, 'point', 0, 0, 0]);
+      accum.seenFeedCount = 0;
+
+      const otPhase = runSimulationPhase({
+        TT: otTT,
+        activeList: otSandboxed,
+        allSeats,
+        seatColors,
+        baseKillsBySeat,
+        timeOffset: otStartSec,
+        maxTicks: Math.round(overtimeMaxSec * 60),
+        postEndTicks: 90,
+        isOvertime: true,
+        cols: otCols,
+        rows: otRows,
+        roundNo,
+        gameNo,
+        progressTotalSec: otStartSec + overtimeMaxSec,
+        hooks,
+        accum,
+      });
+
+      for (const item of otSandboxed) {
+        const otAlive = otTT.R.tanks[item.slotId - 1].alive;
+        aliveFinal.set(item.seatId, otAlive);
+        baseKillsBySeat.set(item.seatId, (baseKillsBySeat.get(item.seatId) || 0) + (otTT.R.kills[item.slotId] || 0));
+        otStatsBySeat.set(item.seatId, {
+          metrics: item.ai.metrics,
+          firePresses: otTT.R.tanks[item.slotId - 1].ctrl?.firePresses || 0,
+        });
+      }
+      finalTimedOut = otPhase.timedOut;
+      gameDurationSec = Number((otStartSec + otPhase.phaseEndSec).toFixed(2));
+    }
+  }
+
   // Confirm razor-thin graze events where tank survived >= 1.5s afterward; coalesce within 3.5s
-  const sortedGrazes = grazeCandidates
-    .filter(g => !deathTime.has(g.slotId) || (deathTime.get(g.slotId) - g.t >= 1.5))
+  const sortedGrazes = accum.grazeCandidates
+    .filter(g => !accum.deathTime.has(g.seatId) || (accum.deathTime.get(g.seatId) - g.t >= 1.5))
     .sort((a, b) => a.seatId - b.seatId || a.t - b.t);
   const confirmedGrazes = [];
   for (const g of sortedGrazes) {
@@ -551,38 +753,39 @@ function runGame(params, hooks = {}) {
       confirmedGrazes.push({ t: g.t, type: 'graze', seatId: g.seatId, minPx: g.minPx });
     }
   }
-  for (const g of confirmedGrazes) matchEvents.push(g);
-  matchEvents.sort((a, b) => a.t - b.t);
+  for (const g of confirmedGrazes) accum.matchEvents.push(g);
+  accum.matchEvents.sort((a, b) => a.t - b.t);
 
-  const gameDurationSec = Number((R.endTime != null ? R.endTime : Math.min(maxGameSec, R.time)).toFixed(2));
-
-  // Build results mapped to room seatId
   const rawResults = sandboxedList.map(it => {
-    const t = R.tanks[it.slotId - 1];
+    const isAlive = !!aliveFinal.get(it.seatId);
     return {
       seatId: it.seatId,
-      alive: t.alive,
-      survivalSec: t.alive ? gameDurationSec : (survivalTime.get(it.slotId) || gameDurationSec),
-      kills: R.kills[it.slotId] || 0,
-      suicides: suicides.get(it.slotId) || 0,
+      alive: isAlive,
+      survivalSec: isAlive ? gameDurationSec : (accum.deathTime.get(it.seatId) || accum.survivalTime.get(it.seatId) || gameDurationSec),
+      kills: baseKillsBySeat.get(it.seatId) || 0,
+      suicides: accum.suicides.get(it.seatId) || 0,
     };
   });
 
-  const standings = computeGameScores(rawResults, gameDurationSec, roundWeight, { timedOut });
+  const standings = computeGameScores(rawResults, gameDurationSec, roundWeight, { timedOut: finalTimedOut });
   const playerStats = {};
   for (const it of sandboxedList) {
-    const ctrl = R.tanks[it.slotId - 1].ctrl;
+    const ctrl = TT.R.tanks[it.slotId - 1].ctrl;
     const m = it.ai.metrics;
+    const otExtra = otStatsBySeat.get(it.seatId);
+    const totalTicks = m.ticks + (otExtra ? otExtra.metrics.ticks : 0);
+    const totalMs = m.totalMs + (otExtra ? otExtra.metrics.totalMs : 0);
+    const maxMs = Math.max(m.maxMs, otExtra ? otExtra.metrics.maxMs : 0);
     playerStats[it.seatId] = {
       seatId: it.seatId,
       tankName: it.player.tankName,
-      avgMs: m.ticks ? Number((m.totalMs / m.ticks).toFixed(3)) : 0,
-      maxMs: Number(m.maxMs.toFixed(3)),
-      ticks: m.ticks,
-      timeouts: m.timeouts,
-      errors: m.errors,
-      errorSamples: m.errorSamples,
-      firePresses: ctrl?.firePresses || 0,
+      avgMs: totalTicks ? Number((totalMs / totalTicks).toFixed(3)) : 0,
+      maxMs: Number(maxMs.toFixed(3)),
+      ticks: totalTicks,
+      timeouts: m.timeouts + (otExtra ? otExtra.metrics.timeouts : 0),
+      errors: m.errors + (otExtra ? otExtra.metrics.errors : 0),
+      errorSamples: [...m.errorSamples, ...(otExtra ? otExtra.metrics.errorSamples : [])].slice(0, 5),
+      firePresses: (ctrl?.firePresses || 0) + (otExtra ? otExtra.firePresses : 0),
     };
   }
 
@@ -597,23 +800,27 @@ function runGame(params, hooks = {}) {
     rows,
     board: { ...TT.INNER },
     walls: initialWalls,
-    wallSnapshots,
-    rosterColors: Object.fromEntries(sandboxedList.map(it => [it.seatId, dynColors[it.slotId]])),
+    wallSnapshots: accum.wallSnapshots,
+    overtime: overtimeMeta,
+    rosterColors: seatColors,
     durationSec: gameDurationSec,
-    timedOut,
+    timedOut: finalTimedOut,
     winnerId,
-    killFeed: capturedKillFeed,
-    matchEvents,
+    killFeed: accum.capturedKillFeed,
+    matchEvents: accum.matchEvents,
     standings,
     playerStats,
-    preDeathSlices,
-    sfxEvents,
-    frames,
+    preDeathSlices: accum.preDeathSlices,
+    sfxEvents: accum.sfxEvents,
+    frames: accum.frames,
   };
 }
 
 module.exports = {
+  MAP_PRESETS,
   chooseBoardSize,
+  resolveBoardSize,
+  chooseOvertimeBoardSize,
   generateDynamicColors,
   encodeKeys,
   runGame,
