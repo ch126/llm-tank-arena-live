@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
@@ -144,6 +145,119 @@ function runWorkerTask(type, payload, onProgress = null) {
     });
     worker.postMessage({ id, type, payload });
   });
+}
+
+function createRoundWorkerPool(maxWorkers = 1) {
+  const limit = Math.max(1, Number(maxWorkers) || 1);
+  const slots = [];
+  const waiters = [];
+  let nextTaskId = 1;
+  let closed = false;
+
+  const ensureWorker = slot => {
+    if (slot.worker) return slot.worker;
+    const worker = new Worker(WORKER_PATH);
+    slot.worker = worker;
+
+    const failActive = err => {
+      const task = slot.activeTask;
+      slot.activeTask = null;
+      slot.busy = false;
+      if (slot.worker === worker) slot.worker = null;
+      if (task) task.reject(err);
+      if (!closed) dispatchNext(slot);
+    };
+
+    worker.on('message', msg => {
+      const task = slot.activeTask;
+      if (!task || !msg || msg.id !== task.id) return;
+      if (msg.progress) {
+        if (task.onProgress) task.onProgress(msg);
+        return;
+      }
+      slot.activeTask = null;
+      slot.busy = false;
+      if (msg.ok) task.resolve(msg.result);
+      else task.reject(new Error(msg.error || 'Worker task error'));
+      if (!closed) dispatchNext(slot);
+    });
+
+    worker.on('error', err => {
+      worker.terminate().catch(() => {});
+      failActive(err);
+    });
+
+    worker.on('exit', code => {
+      if (closed) {
+        if (slot.worker === worker) slot.worker = null;
+        return;
+      }
+      failActive(new Error(`Worker exited unexpectedly with code ${code}`));
+    });
+
+    return worker;
+  };
+
+  const dispatchToSlot = (slot, task) => {
+    slot.busy = true;
+    slot.activeTask = task;
+    try {
+      const worker = ensureWorker(slot);
+      worker.postMessage({ id: task.id, type: task.type, payload: task.payload });
+    } catch (err) {
+      slot.activeTask = null;
+      slot.busy = false;
+      task.reject(err);
+    }
+  };
+
+  const dispatchNext = slot => {
+    if (closed || slot.busy || !waiters.length) return;
+    const nextTask = waiters.shift();
+    dispatchToSlot(slot, nextTask);
+  };
+
+  return {
+    run(type, payload, onProgress = null) {
+      if (closed) return Promise.reject(new Error('Round worker pool already closed'));
+      return new Promise((resolve, reject) => {
+        const task = { id: nextTaskId++, type, payload, onProgress, resolve, reject };
+        let target = slots.find(s => !s.busy);
+        if (!target && slots.length < limit) {
+          target = { worker: null, busy: false, activeTask: null };
+          slots.push(target);
+        }
+        if (target) dispatchToSlot(target, task);
+        else waiters.push(task);
+      });
+    },
+    busyCount() {
+      return slots.reduce((n, s) => n + (s.busy ? 1 : 0), 0) + waiters.length;
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      const err = new Error('Round worker pool closed');
+      while (waiters.length) {
+        const w = waiters.shift();
+        w.reject(err);
+      }
+      for (const s of slots) {
+        if (s.activeTask) {
+          const t = s.activeTask;
+          s.activeTask = null;
+          t.reject(err);
+        }
+        s.busy = false;
+        if (s.worker) {
+          const w = s.worker;
+          s.worker = null;
+          w.terminate().catch(() => {});
+        }
+      }
+      slots.length = 0;
+    },
+  };
 }
 
 class RoomManager {
@@ -641,12 +755,65 @@ class RoomManager {
       };
     });
 
+    const cpuCount = Math.max(1, (os.cpus() || []).length);
+    const maxWorkers = Math.min(2, cpuCount);
+    const maxBufferedAhead = 6;
+    const simPool = createRoundWorkerPool(maxWorkers);
     const jobs = new Map();
+    let currentPlayGameNo = 0;
+    let activeNextPrefetch = null;
+    let nextJobTimer = null;
+
+    const buildHeaderForGame = (gameResult, priorScores) => ({
+      roundNo,
+      gameNo: gameResult.gameNo,
+      totalGames: room.gamesPerRound,
+      seed: gameResult.seed,
+      cols: gameResult.cols,
+      rows: gameResult.rows,
+      board: gameResult.board,
+      walls: gameResult.walls,
+      overtime: gameResult.overtime || null,
+      rosterColors: gameResult.rosterColors,
+      durationSec: gameResult.durationSec,
+      timedOut: gameResult.timedOut,
+      maxGameSec: room.config.maxGameSec,
+      roundWeight,
+      priorScores,
+      players: playersPayload.map(p => ({
+        seatId: p.seatId,
+        tankName: p.tankName,
+        baseModel: p.baseModel,
+        version: p.version,
+      })),
+    });
+
+    const tryBroadcastNextPrefetch = () => {
+      if (!activeNextPrefetch) return;
+      if (!room.activeRound || room.activeRound.roundNo !== roundNo) return;
+      if (room.liveState?.header?.gameNo !== activeNextPrefetch.forGameNo) return;
+      const nextGNo = activeNextPrefetch.nextGameNo;
+      const nj = jobs.get(nextGNo);
+      if (!nj || !nj.done || !nj.result) return;
+      const pKey = `${roundNo}:${nextGNo}`;
+      if (room.prefetchedPacks.has(pKey)) return;
+      const nHeader = buildHeaderForGame(nj.result, activeNextPrefetch.priorScores);
+      const nPacked = packGameForClient(nHeader, nj.result);
+      const nWireCache = buildPackedWireCache(nPacked);
+      room.prefetchedPacks.set(pKey, { header: nHeader, gameResult: nj.result, packed: nPacked, wireCache: nWireCache });
+      this.broadcastEvent(room, {
+        type: 'game_prefetched',
+        roundNo,
+        gameNo: nextGNo,
+        liveUrl: `/api/rooms/${room.code}/live-game?round=${roundNo}&game=${nextGNo}`,
+      });
+    };
+
     const startGameJob = gNo => {
       if (gNo > room.gamesPerRound || jobs.has(gNo)) return jobs.get(gNo);
       const seed = room.baseSeed + roundNo * 97 + gNo * 13;
-      const job = { done: false, promise: null };
-      job.promise = runWorkerTask(
+      const job = { done: false, result: null, promise: null };
+      job.promise = simPool.run(
         'runGame',
         {
           seed,
@@ -675,7 +842,14 @@ class RoomManager {
         }
       ).then(res => {
         job.done = true;
+        job.result = res;
+        tryBroadcastNextPrefetch();
+        pumpQueue();
         return res;
+      }, err => {
+        job.done = true;
+        pumpQueue();
+        throw err;
       });
       // Prevent unhandled rejection before this job is awaited in order
       job.promise.catch(() => {});
@@ -683,44 +857,49 @@ class RoomManager {
       return job;
     };
 
-    const buildHeaderForGame = (gameResult, priorScores) => ({
-      roundNo,
-      gameNo: gameResult.gameNo,
-      totalGames: room.gamesPerRound,
-      seed: gameResult.seed,
-      cols: gameResult.cols,
-      rows: gameResult.rows,
-      board: gameResult.board,
-      walls: gameResult.walls,
-      overtime: gameResult.overtime || null,
-      rosterColors: gameResult.rosterColors,
-      durationSec: gameResult.durationSec,
-      timedOut: gameResult.timedOut,
-      maxGameSec: room.config.maxGameSec,
-      roundWeight,
-      priorScores,
-      players: playersPayload.map(p => ({
-        seatId: p.seatId,
-        tankName: p.tankName,
-        baseModel: p.baseModel,
-        version: p.version,
-      })),
-    });
-
-    // Start only game 1 immediately so a 2-vCPU host never contends during first-game generation
-    startGameJob(1);
+    const pumpQueue = () => {
+      if (!room.activeRound || room.activeRound.roundNo !== roundNo) return;
+      const startIdx = Math.max(1, currentPlayGameNo);
+      while (true) {
+        let nextUnstarted = 0;
+        let readyAhead = 0;
+        let bufferedAhead = 0;
+        for (let g = startIdx; g <= room.gamesPerRound; g++) {
+          const j = jobs.get(g);
+          if (!j) {
+            if (!nextUnstarted) nextUnstarted = g;
+          } else if (g > currentPlayGameNo) {
+            bufferedAhead += 1;
+            if (j.done) readyAhead += 1;
+          }
+        }
+        if (!nextUnstarted) break;
+        const targetConcurrency = (currentPlayGameNo === 0 || room._waitingGameNo > 0 || readyAhead < 2)
+          ? maxWorkers
+          : 1;
+        if (simPool.busyCount() >= targetConcurrency) break;
+        if (nextUnstarted > currentPlayGameNo && bufferedAhead >= maxBufferedAhead) break;
+        startGameJob(nextUnstarted);
+      }
+    };
 
     const roundGames = [];
     room.activeRound = { roundNo, weight: roundWeight, games: roundGames };
     room.prefetchedPacks.clear();
-    let nextJobTimer = null;
+
+    // Kick off rolling precompute immediately (bursts to 2 workers on 2-vCPU hosts until >=2 games buffered)
+    pumpQueue();
 
     try {
       for (let gameNo = 1; gameNo <= room.gamesPerRound; gameNo++) {
         room.skipGameFlag = false;
-        const curJob = startGameJob(gameNo);
+        currentPlayGameNo = gameNo;
+        activeNextPrefetch = null;
+        if (!jobs.has(gameNo)) startGameJob(gameNo);
+        const curJob = jobs.get(gameNo);
         if (!curJob.done) {
           room._waitingGameNo = gameNo;
+          pumpQueue();
           this.broadcastEvent(room, {
             type: 'game_preparing',
             roundNo,
@@ -788,7 +967,7 @@ class RoomManager {
           });
         }
 
-        // Precompute & prefetch next game cleanly in background while current game plays back
+        // Precompute & prefetch next game cleanly via rolling worker pool while current game plays back
         if (gameNo + 1 <= room.gamesPerRound) {
           if (nextJobTimer) {
             clearTimeout(nextJobTimer);
@@ -798,34 +977,20 @@ class RoomManager {
           const nextRoundSnapshot = { roundNo, weight: roundWeight, games: [...roundGames, gameResult] };
           const nextPriorStandings = aggregateStandings(occupied, [...room.rounds, nextRoundSnapshot]);
           const nextPriorScores = Object.fromEntries(nextPriorStandings.map(s => [s.seatId, s.totalScore]));
-          const schedulePrefetch = () => {
-            const nj = startGameJob(nextGNo);
-            nj.promise.then(nextRes => {
-              if (!room.activeRound || room.activeRound.roundNo !== roundNo) return;
-              if (room.liveState?.header?.gameNo !== gameNo) return;
-              const pKey = `${roundNo}:${nextGNo}`;
-              if (room.prefetchedPacks.has(pKey)) return;
-              const nHeader = buildHeaderForGame(nextRes, nextPriorScores);
-              const nPacked = packGameForClient(nHeader, nextRes);
-              const nWireCache = buildPackedWireCache(nPacked);
-              room.prefetchedPacks.set(pKey, { header: nHeader, gameResult: nextRes, packed: nPacked, wireCache: nWireCache });
-              this.broadcastEvent(room, {
-                type: 'game_prefetched',
-                roundNo,
-                gameNo: nextGNo,
-                liveUrl: `/api/rooms/${room.code}/live-game?round=${roundNo}&game=${nextGNo}`,
-              });
-            }).catch(() => {});
-          };
+          activeNextPrefetch = { forGameNo: gameNo, nextGameNo: nextGNo, priorScores: nextPriorScores };
           if (leadInMs > 0) {
             nextJobTimer = setTimeout(() => {
               nextJobTimer = null;
-              schedulePrefetch();
+              tryBroadcastNextPrefetch();
+              pumpQueue();
             }, leadInMs);
             if (nextJobTimer.unref) nextJobTimer.unref();
           } else {
-            schedulePrefetch();
+            tryBroadcastNextPrefetch();
+            pumpQueue();
           }
+        } else {
+          pumpQueue();
         }
 
         await this._waitPlaybackSynced(room, gameResult);
@@ -870,6 +1035,7 @@ class RoomManager {
         clearTimeout(nextJobTimer);
         nextJobTimer = null;
       }
+      simPool.close();
       room.prefetchedPacks.clear();
       room.activeRound = null;
     }

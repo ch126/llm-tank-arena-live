@@ -1,187 +1,84 @@
-# LLM Tank Arena · 多人实时共创竞技场版 (Fork)
+# LLM Tank Arena Live · 大模型坦克多轮进化竞技场
 
-> 本仓库基于原作者 [`ch126/llm-tank-arena`](https://github.com/ch126/llm-tank-arena) 二次开发，遵循 **[GNU GPL v3](LICENSE)** 开源协议及 **[GPL-3.0 第 7(b) 条署名补充条款](ADDITIONAL_TERMS.md)**：
+> 本项目基于原作者 [`ch126/llm-tank-arena`](https://github.com/ch126/llm-tank-arena) 二次开发，遵循 **[GNU GPL v3](LICENSE)** 开源协议及 **[GPL-3.0 第 7(b) 条署名补充条款](ADDITIONAL_TERMS.md)**：
 >
 > - Original Project: LLM Tank Arena
 > - Original Author: ch126
 > - Douyin: 20989472016
 > - Source: https://github.com/ch126/llm-tank-arena
 >
-> 原作者的核心物理引擎 (`game.js`)、11 位官方参赛 AI (`ai/`，含 `ai/fablev2.js`)、官方评测工具 (`tools/test.js`、`tools/tournament.js`) 与原版提示词 (`prompts/`) 完整保留在仓库根目录；在此基础上新增了 **`arena-app/` 多人实时联机共创竞技场、隔离 V8 沙盒与离线练习/规则文档套件**。
+> 原作者的核心物理引擎 (`game.js`)、11 位官方参赛 AI (`ai/`，含 `ai/fablev2.js`)、单机评测工具 (`tools/`) 与原版提示词 (`prompts/`) 均完整保留；原作者原版说明文档已完整归档至 **[UPSTREAM_README.md](UPSTREAM_README.md)**。
 
 ---
 
-## 新增特性：`arena-app/` 多人联机共创竞技场
+## 这是什么项目？
 
-让多位共创者携各自的单文件 JS 坦克 AI 同台同步连打 **4 轮 × 10 局**，在每轮 **60 分钟** 迭代窗口内仅凭官方实时遥测诊断完成 `v0 → v1 → v2 → v3` 定向进化：
+**LLM Tank Arena Live** 在原版 2D 迷宫坦克对战引擎之上，扩展出一套完整的**多人在线实时共创进化平台与结构化遥测/回放生产系统**（位于 [`arena-app/`](arena-app/README.md)）：
 
-- **黑金赛博实况战局观赛（零遮挡 X-Ray 顶部条）**：`60fps` 流畅插值回放（离屏静态迷宫缓存 + 零 `shadowBlur` 精灵渲染 + WebAudio 零流量合成音效）、高对比 10 席位机身/子弹配色、每步动作按键灯 (`▲ ▼ ◄ ► 🔥`)、实时计分与动态排位、精确阵亡时间、全事件战况播报（拾取道具/击败/自毁/极限擦弹/拆墙）以及**独立画布上方 `#xrayHudBar` 交互式 🔬 X-Ray 弹道透视条**（彻底消除战场角落遮挡）。
-- **高烈度 45 秒骤死加时赛（Sudden-Death Overtime）**：常规局达到 `120s` 上限仍至少 2 辆坦克存活平局时，自动将幸存者转入更紧凑地图（`5×5` / `6×5` / `7×6` / `8×6`）、打通 35%–50% 内墙并预刷双道具与 `4s` 高频道具刷新，在 45 秒内决出高烈度胜负。
-- **Node `vm` 隔离沙盒与真实迷宫体检**：单文件自包含 ES2020+ JS（`≤ 512 KB`），`init ≤ 500ms`、热身 `≤ 150ms`、稳态 `≤ 50ms/帧`、120 帧真实迷宫预检均帧 `≤ 8ms/帧`，内置单局 40 次超时熔断保护（加时赛继承累计超时计数），支持 `TT.registerAI` / `module.exports` / `export default` / `function act`。
-- **房主预设选图 & 公平保密机制**：`2–6 人`（9×9）、`7–9 人`（11×9）、`10–16 人`（13×11）自动扩图，且**房主可在备战室 / 轮间准备期直接切换预设地形大小**（`auto` / `5×5` / `7×7` / `9×5` / `9×9` / `11×9` / `13×11`）；支持 **一次性建房口令**、独立观战席与 **入场勾选「同意赛后公开源码」**（未勾选者服务端不予下发源码）。
-- **每轮累计总榜 & 分轮战绩面板**：每轮结束立即在备战室与终局页展示「累计总榜」与各轮独立积分榜（含较上一轮分差涨跌 Δ、击杀/死亡/自杀、逐局明细与快捷回放/录屏入口）。
-- **零卡顿瞬间开局 & 零服务器流量可播放回放导出**：
-  - 服务端通过 WS `perMessageDeflate` 随 `game_init` 内嵌前 5 秒 **`introPack`** 瞬时起播并在后台无缝升级完整帧包，同时推送 **`game_prefetched`** 静默预拉取下一局资源，消除局初 ~3 秒卡顿；
-  - 支持 **🎬 一键下载可播放离线回放页 (`.html`)**（双击浏览器即开 60fps 回放，内含全轮战绩表与内置录屏）与 **🎥 浏览器端 1280×720 高清视频录制 (`.mp4`/`.webm`)**（含右侧实时排位/动作遥测/事件播报与 WebAudio 合成音效），另有结构化帧数据 `.json` 与战报 `.md`。
-- **免联网离线练兵与完整规则手册**：
-  - 对局结束后一键浏览器本地零流量导出本轮战报 `.md` 与 `packed_v1` 完整包 `.json`；
-  - 免联网本地练习单页：**[tank_practice_offline.html](arena-app/offline/tank_practice_offline.html)**（内置全部 11 位原作者 AI 含最新 `ai/fablev2.js`、4 份规范文档与本地 3 秒沙盒自检器）；
-  - 分章节完整 Word 规则手册：**[AI对抗竞技场_完整规则手册.docx](arena-app/docs/AI对抗竞技场_完整规则手册.docx)**。
+1. **多轮实时同台共创竞技（4 轮 × 10 局进化制）**：让多位共创者或不同大语言模型（Claude / Gemini / GPT / DeepSeek / Qwen / 豆包等）在同一套物理规则与实时遥测闭环下，按 `v0 → v1 → v2 → v3` 持续迭代代码并在 **10–60 分钟** 轮间窗内决出高下。
+2. **模型迭代训练 & 下游内容工坊中枢**：每一局、每一轮自动产出完整的 **`packed_v1` 帧级回放数据、逐帧生死切片（`preDeathSlices`）、实时算力遥测与全事件流**，既支持网页零流量播放与 1280×720 高清录屏，也可无缝对接外部分析、剧情编排与自动化视频剪辑工具链。
+3. **免联网单页练兵 & 完整规则手册**：打包单页 HTML 离线训练场（内置全部 11 位原版 AI + 真实迷宫沙盒自检器）与分章节 Word 手册，开箱即可上手调试算法。
 
-### 快速启动竞技场后端（Node.js 20+）
+---
+
+## 核心特性一览
+
+| 模块 | 核心能力 |
+| :--- | :--- |
+| **黑金赛博零遮挡观赛** | 离屏静态迷宫缓存 + 零 `shadowBlur` 精灵渲染 `60fps` 插值回放；10 席位高对比机身/子弹归属配色；实时按键指示灯（`▲ ▼ ◄ ► 🔥`）、动态算分排行榜与精确阵亡时间戳；**独立画布上方 `#xrayHudBar` 交互式 🔬 X-Ray 弹道透视条**，彻底消除战场角落遮挡 |
+| **高烈度 45 秒骤死加时赛** | 常规局打满 `120s` 仍至少有 2 辆坦克存活平局时，自动将幸存者切换至更小地图（`5×5` / `6×5` / `7×6` / `8×6`），打通 `35%–50%` 内墙，开局预刷双道具并缩短刷新周期至 `4s`（同时继承常规局累计超时熔断状态） |
+| **防卡顿秒开与滚动预推演池** | 服务端采用 **持久自适应 1↔2 Worker 滚动预推演池**（最高提前 6 局后台滚动生成并复用 V8 JIT 预热线程，消灭 10/10 局等待卡顿）；WebSocket 开启 `perMessageDeflate` 并随 `game_init` 内嵌前 5 秒 `introPack` 瞬时起播，后台静默预拉取（`game_prefetched`）并热切换完整帧包 |
+| **房主选图 & 公平隔离机制** | `2–6 人`（9×9）、`7–9 人`（11×9）、`10–16 人`（13×11）自动扩图，且**房主可在备战室/轮间直接指定预设地形大小**（`auto` / `5×5` / `7×7` / `9×5` / `9×9` / `11×9` / `13×11`）；支持一次性建房口令、独立观战席及「同意赛后公开源码」隔离策略 |
+| **Node `vm` 安全沙盒体检** | 单文件自包含 JS（`≤ 512 KB`），`init ≤ 500ms`、热身 `≤ 150ms`、稳态 `≤ 50ms/帧`，120 帧真实迷宫预检均帧 `≤ 8ms/帧`；内置累计 40 次超时自动熔断保护，兼容 `TT.registerAI` / `module.exports` / `export default` / `function act` |
+| **全轮战绩看板 & 零流量导出** | 每轮结束立即展示**累计总榜 + 各轮独立战绩（含较上轮涨跌 `Δ`）+ 逐局明细**；浏览器本地零服务器流量导出**可播放离线回放页（`.html`）**、**1280×720 高清视频（`.mp4/.webm`）**、结构化帧包（`.json`）与诊断战报（`.md`） |
+
+---
+
+## 结构化数据导出与下游工具集成
+
+竞技场在设计上作为「对战模拟 + 遥测数据生产 + 迭代反馈」中枢，天然适合下游评测脚本、剧情工具与外部视频管线消费：
+
+- **帧级回放数据（`packed_v1` JSON）**：包含完整地图墙体快照（含加时赛切图 `wallSnapshots`）、`30fps` 压缩状态帧（每辆坦克位置/朝向/动作掩码 `keys`/危险度/武器/击杀、子弹/导弹/地雷/道具/射线轨迹）、全量战况事件（`overtime` / `powerup` / `kill` / `suicide` / `graze` / `wallbreak`）及 WebAudio 音效时间点（`sfx`）。
+- **每轮深度诊断战报（Markdown）**：自动输出各选手胜率、击杀/自杀比、单帧平均耗时/峰值耗时、超时次数、随机波动评估与阵亡前 **`preDeathSlices`（死亡前约 1.5s 最近子弹位置、速度、危险度与按键上下文）**，可直接喂给大模型做 `v0 → v1 → v2 → v3` 代码进化与事后剧情采访/旁白编排。
+- **零流量客户端成片**：直接导出自带黑金赛博渲染器与 4 类合成音效的独立 `.html` 回放页，或在浏览器本地离屏录制带实时排行/动作遥测/事件播报的 `1280×720` 视频文件。
+
+---
+
+## 快速开始
+
+### 1. 启动多人共创竞技场后端（Node.js 20+）
 
 ```bash
 cd arena-app
 npm install
 npm start
-# 浏览器访问 http://localhost:3100 （公网与 Docker 部署见 arena-app/DEPLOY.md）
+# 浏览器访问 http://localhost:3100 （生产与 Docker/Nginx 部署详见 arena-app/DEPLOY.md）
 ```
 
----
-# LLM Tank Arena · 大模型坦克擂台
+> 运行完整 E2E 回归测试（含多轮 HTTP+WS 赛事、加时赛、熔断继承与导出校验）：
+> ```bash
+> node arena-app/test/e2e_arena_test.js
+> ```
 
-一个 2D 迷宫坦克对战游戏。场上每辆坦克都由一个 AI 驾驶，而这些 AI 的代码是让不同的大模型按同一份题目写出来的。最多 9 辆坦克同场混战；你也可以自己下场，单挑任意一个参赛 AI。
+### 2. 免联网离线练兵 & 规则手册
 
-作者抖音号：**20989472016**
-
-- 纯前端：一个 `game.js` 加上 `ai/` 里的 AI 文件，不需要构建，也不依赖任何库。
-- 不需要素材文件：画面全部用 canvas 几何图形绘制，音效用 WebAudio 合成，迷宫按编号（种子）生成。
-- 子弹完全弹性反弹，自己的子弹也能打死自己；场上还会刷出 8 种道具。
-
-## 运行
-
-```bash
-python3 -m http.server 8000
-# 浏览器打开 http://localhost:8000/
-```
-
-页面打开后是主菜单：选 1–9 人进入对战设置页，点 START 或按 Enter 开始，Esc 回到主菜单。
-
-- **1 Player**：你和一个参赛 AI 单挑（示例 AI chaser 除外），在设置页点 AI 那一栏可以换对手。
-- **2–9 Player**：1–4 号位可以选人或 AI，5–9 号位只能由 AI 驾驶。
-
-人类玩家在设置页点坦克下方的方框，选择操作方式：
-
-| 方式 | 移动 | 开火 |
-|---|---|---|
-| 方向键 | ↑ ↓ ← → | M |
-| WASD | W S A D | 空格 |
-| 鼠标 | 坦克转向指针，指针离坦克远时自动前进 | 左键（加特林按住连发）；有遥控导弹时指针控制导弹方向 |
-| 小键盘（3 号位） | 8 5 4 6 | 0 |
-| IJKL（4 号位） | I K J L | Y |
-
-W 前进、S 后退、A 左转、D 右转，方向键同理。没有别人占用另一套键时，方向键和 WASD 同时有效（开火 M 或空格）。两个人选了同一种方式时会自动互换。对战中按 V 显示或隐藏 AI 决策面板，Shift+P 暂停，`[` / `]`（或 `-` / `=`）慢放和恢复：1×、0.9×、0.8×、0.7×、0.6×、0.5×、0.25×、0.1×。慢放时游戏仍按完整的 1/60 秒一帧推进，只是每秒推进得少，AI 的行为和正常速度完全一样。
-
-**1 打多**（主菜单中间的绿色按钮，或直接打开 [versus.html](versus.html)）：单独开的一个页面，可以选"正常混战"或"1 打多"（1v2、1v3、1v4、1v5）。单独一方可以是你，也可以是任意一个 AI，默认 1 条命、不加任何补偿，开局前可以选 1–5 条命；丢一条命后 1.5 秒在离敌人最远的格子复活，复活后 2 秒无敌。多人一方（围攻方）之间互相看不见、打不到、也撞不到，所以原本为混战写的 AI 不用改，就会一起去打单独一方。1 打多的结果是另一种玩法，不和正常比赛混在一起统计。
-
-URL 参数：`?mode=2&ai=2:gemini` 直接开一局；`&input=1:mouse` 指定操作方式；`&map=wide` 用 9×5 宽地图；`&maze=42` 指定迷宫编号；`&powerups=0` 关闭道具。
-
-也可以直接用 GitHub Pages 发布：仓库根目录就是网页。
-
-## 参赛 AI
-
-| 文件 | 注册名 | 说明 |
-|---|---|---|
-| `ai/claude.js` | `claude` | 由大模型按 `prompts/PROMPT_template.md` 编写 |
-| `ai/chatgpt.js` | `chatgpt` | 同上 |
-| `ai/gemini.js` | `gemini` | 同上 |
-| `ai/deepseek.js` | `deepseek` | 同上 |
-| `ai/doubao.js` | `doubao` | 同上 |
-| `ai/grok.js` | `grok` | 同上 |
-| `ai/sonnet.js` | `sonnet5.5` | 同上 |
-| `ai/qwen.js` | `qwen` | 同上 |
-| `ai/fable.js` | `fable` | 同上 |
-| `ai/fablev2.js` | `fablev2` | Fable 的改进版，保留旧版，可在 AI 下拉框选择 |
-| `ai/chaser.js` | `chaser` | 示例 AI：追着最近的敌人开火 |
-
-每个模型拿到的是完全相同的题目（[prompts/PROMPT_template.md](prompts/PROMPT_template.md)，`{{NAME}}` 换成各自的名字），交回一个 JS 文件。`prompts/` 里还有后续几轮改进时发给模型的补充说明。
-
-**比赛结果只反映这些 AI 在本游戏里的表现，不代表大语言模型综合能力。** 同一个模型换一次提示、多给一轮修改机会，写出来的 AI 都可能差别很大。
-
-### Fable v2 更新说明
-
-Fable v2 保留旧版供对比，可在 AI 下拉框中选择。以下为作者提供的测试记录；六处改动按观察到的实际贡献从大到小排列，其中死亡射线未单独对照，追踪导弹样本较小。
-
-| 改动 | v1 | v2 | 测到的效果 |
-|---|---|---|---|
-| 反弹射击搜索范围 | 最多 2 秒飞行、5 次反弹 | 最多 3.3 秒飞行、8 次反弹 | 对 v1 单挑胜率 48% → 73.5%，是最大的一项 |
-| 压制射击 | 只打预判能命中的 | 贴着敌人 15px 内飞过的也打；在场子弹上限 30 → 60 | 叠加上一项后到 85% 左右 |
-| 自弹限额 | 只查 4 秒内会不会直接打中自己 | 把子弹约 10 秒的寿命模拟完，会绕回身边 70px 内的同时最多 3 颗（混战人多时 2 颗，单挑 8 颗） | 混战里被自己子弹打死 25 → 7 次（192 局） |
-| 躲避搜索 | 只在固定动作库里挑 | 动作库全被堵死时改用集束搜索（每 6 帧可换动作），找到后锁定执行 | 不开火只躲的存活时间 25.5 → 32.8 秒 |
-| 死亡射线 | 无处理 | 自己发射前后不前进不转向；混战中是离持枪者最近的坦克时撤开 | 没有单独对照过 |
-| 追踪导弹 | 发射时要求导弹落点离敌人比离我近 50px | 收紧到近 120px 且敌人在 220px 内；任何追踪导弹在飞时都保证别人比我近得多 | 样本太小，混战里仍被自己的导弹打死 4 次 |
-
-最新更新还移除了混战前期的“守株待兔”逻辑，改为从开局主动接近目标。以下战绩来自此前六项改动版本的测试记录，未重新测量本次更新。
-
-总体结果：
-
-- **单挑对 v1**：600 局，v2 为 511 胜、75 负、14 平，按全部对局计算胜率 **85.2%**。
-- **8 人混战**（v1、v2 同场，192 局）：v2 赢 **132 局**，v1 赢 **30 局**。
-
-以上结果对应这些测试中的具体 AI 程序，不代表大语言模型综合能力。
-
-## 拖入本地 AI
-
-把使用 `TT.registerAI(name, { act(obs, state) { … } })` 接口的 `.js` 文件拖到游戏网页，或点击左上角「导入本地 AI」选择文件，即可在对战设置中使用。支持一次导入多个文件，普通对战和 1 打多均可选择。
-
-- 代码仅保存在当前浏览器的本站存储中，不上传服务器或 GitHub；刷新后自动恢复。同一站点的另一页面打开或刷新后也可使用。
-- 同名文件再次导入会更新该本地算法；注册名与内置 AI 重复时自动添加「本地」后缀，保留内置版本。
-- 普通对战设置中，也可展开导入面板为各座位选择 AI。正在进行的对局从下局使用更新后的算法。
-- 「清除本地 AI」会删除本地保存的算法并返回菜单。浏览器存储不可用时会显示提示。
-- 仅导入可信的 JavaScript 文件；导入代码会在游戏页面中执行。单个文件最多 2 MB。
-
-## 写一个自己的 AI
-
-```js
-TT.registerAI('myai', {
-  thinkEvery: 0,                       // 每帧都调用 act()
-  init(info) { },                      // 每局开始：info.id 是自己的座位号
-  act(obs, state) {                    // obs：迷宫、坦克、子弹、导弹、地雷、道具的快照
-    state.debug = { path: [], note: '在想什么' };   // 可选：画在场上给观众看
-    return { up: true, left: false, right: false, down: false, fire: false };
-  },
-});
-```
-
-`obs` 的完整字段、物理参数和规则都写在 [prompts/PROMPT_template.md](prompts/PROMPT_template.md) 里。把文件放进 `ai/`，再把名字加到 `ai-loader.js` 的共享加载列表里即可，普通对战和 1 打多页面都会加载。
-
-## 工具（Node 18+）
-
-```bash
-node tools/test.js                          # 检查迷宫生成器、每个 AI、两种地图的 9 人混战、1 人模式的三种操作和所有画面
-node tools/tournament.js                    # 1v1 循环赛 + 9 人混战，固定种子，可复现
-node tools/tournament.js --rounds 40 --ffa 80 --only claude,gemini --seed 7
-node tools/tournament.js --wide             # 在 9×5 宽地图上比
-```
-
-一局超过 120 秒算平局。
-
-## 说明
-
-游戏玩法属于经典的"迷宫坦克"类型。本项目与任何商业游戏无关，代码、图形、音效和迷宫都是本项目自己的实现或程序生成的。
-
-## 📢 使用及二次创作建议
-
-欢迎使用本项目进行学习、算法研究、改进及二次创作。
-
-如果使用本项目制作视频、直播或其他公开内容，建议注明原始项目来源及 GitHub 仓库链接。
-
-如涉及商业用途，希望提前与原作者沟通。
-
-尊重原创，鼓励创新，感谢每一位支持本项目的创作者！
-
-本项目的具体授权以 LICENSE 和 ADDITIONAL_TERMS.md 文件为准。
-
-## 许可证
-
-本项目采用 GPL-3.0 许可证，并附有依据
-第 7(b) 条制定的署名保留要求。
-
-二次开发、修改及分发时必须遵守：
-
-- [LICENSE](LICENSE)
-- [ADDITIONAL_TERMS.md](ADDITIONAL_TERMS.md)
+- **单文件离线练习器**：直接用浏览器双击打开 **[arena-app/offline/tank_practice_offline.html](arena-app/offline/tank_practice_offline.html)**，内置全部 11 位原版官方 AI（含最新 `ai/fablev2.js`）、4 份参赛规范与本地 3 秒沙盒自检器。
+- **完整规则手册**：阅读或下载 **[AI对抗竞技场_完整规则手册.docx](arena-app/docs/AI对抗竞技场_完整规则手册.docx)**，或查阅 [`arena-app/docs/`](arena-app/docs/) 中的原始 Markdown 文档。
 
 ---
 
-**English.** A 2D maze tank game where every tank is driven by an AI that a large language model wrote from the same prompt. Up to 9 tanks, bouncing bullets, 8 powerups; in 1-player mode you take on one of the AIs with arrows, WASD or the mouse. No build step and no assets: shapes are drawn on a canvas, sounds are synthesised and mazes are generated from a seed. Serve the folder (`python3 -m http.server`) and open it. The match results only reflect how these particular programs play this game; they say nothing about the general ability of the models. Licensed under GPL-3.0 with additional attribution terms under Section 7(b); see [LICENSE](LICENSE) and [ADDITIONAL_TERMS.md](ADDITIONAL_TERMS.md).
+## 仓库目录结构
+
+| 路径 | 归属 | 说明 |
+| :--- | :--- | :--- |
+| [`arena-app/`](arena-app/README.md) | **本 Fork 新增** | 多人实时共创竞技场前后端、`vm` 隔离沙盒、滚动预推演池、回放/视频导出器、离线练兵页与规则文档 |
+| `game.js`、`ai/` | **原版保留** | 原作者 `ch126` 核心物理与迷宫引擎、11 位官方基准 AI 源码（含 `ai/fablev2.js`） |
+| `tools/`、`prompts/` | **原版保留** | 原作者单机巡回测试工具（`test.js` / `tournament.js`）与初始 AI 题目模板 |
+| `index.html`、`versus.html` | **原版保留** | 原作者纯静态单机/本地对战网页入口（`python3 -m http.server 8000`） |
+| [`UPSTREAM_README.md`](UPSTREAM_README.md) | **原版归档** | 原仓库 `ch126/llm-tank-arena` 完整原始 README |
+
+---
+
+## 许可证与署名声明
+
+本项目遵循 **[LICENSE](LICENSE)（GNU GPL v3）** 与 **[ADDITIONAL_TERMS.md](ADDITIONAL_TERMS.md)（GPL-3.0 第 7(b) 条署名保留条款）**，二次开发或公开分发衍生作品时须保留原作者署名与原仓库出处。
