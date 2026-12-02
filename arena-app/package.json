@@ -1,0 +1,14 @@
+{
+  "name": "llm-tank-arena-live",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Co-creator live competitive AI tank arena (4 rounds x 10 games, isolated V8 sandbox)",
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node test/e2e_arena_test.js",
+    "build:offline": "node scripts/build_offline_practice.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

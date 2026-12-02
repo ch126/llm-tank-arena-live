@@ -1,3 +1,38 @@
+# LLM Tank Arena · 多人实时共创竞技场版 (Fork)
+
+> 本仓库基于原作者 [\ch126/llm-tank-arena\](https://github.com/ch126/llm-tank-arena) 二次开发，遵循 **[GNU GPL v3](LICENSE)** 开源协议及 **[GPL-3.0 第 7(b) 条署名补充条款](ADDITIONAL_TERMS.md)**：
+>
+> - Original Project: LLM Tank Arena
+> - Original Author: ch126
+> - Douyin: 20989472016
+> - Source: https://github.com/ch126/llm-tank-arena
+>
+> 原作者的核心物理引擎 (\game.js\)、11 位官方参赛 AI (\i/\，含 \i/fablev2.js\)、官方评测工具 (\	ools/test.js\、\	ools/tournament.js\) 与原版提示词 (\prompts/\) 完整保留在仓库根目录；在此基础上新增了 **\rena-app/\ 多人实时联机共创竞技场、隔离 V8 沙盒与离线练习/规则文档套件**。
+
+---
+
+## 新增特性：\rena-app/\ 多人联机共创竞技场
+
+让多位共创者携各自的单文件 JS 坦克 AI 同台同步连打 **4 轮 × 10 局**，在每轮 **60 分钟** 迭代窗口内仅凭官方实时遥测诊断完成 \0 → v1 → v2 → v3\ 定向进化：
+
+- **黑金赛博实况战局观赛**：\60fps\ 流畅插值回放（离屏静态迷宫缓存 + 零 \shadowBlur\ 精灵渲染 + WebAudio 零流量合成音效）、高对比 10 席位机身/子弹配色、每步动作按键灯 (\▲ ▼ ◄ ► 🔥\)、实时计分与动态排位、精确阵亡时间、全事件战况播报（拾取道具/击败/自毁/极限擦弹/拆墙）以及交互式 **🔬 X-Ray 弹道透视**。
+- **Node \m\ 隔离沙盒与真实迷宫体检**：单文件自包含 ES2020+ JS（\≤ 512 KB\），\init ≤ 500ms\、热身 \≤ 150ms\、稳态 \≤ 50ms/帧\、120 帧真实迷宫预检均帧 \≤ 8ms/帧\，内置单局 40 次超时熔断保护，支持 \TT.registerAI\ / \module.exports\ / \xport default\ / \unction act\。
+- **多人自适应地图 & 公平保密机制**：\2–6 人\（9×9）、\7–9 人\（11×9）、\10–16 人\（13×11）自动扩图；支持 **一次性建房口令**、独立观战席与 **入场勾选「同意赛后公开源码」**（未勾选者服务端不予下发源码）。
+- **零服务器流量本地导出与离线练兵**：
+  - 对局结束后一键浏览器本地零流量导出本轮战报 \.md\ 与 \packed_v1\ 完整包 \.json\；
+  - 免联网本地练习单页：**[tank_practice_offline.html](arena-app/offline/tank_practice_offline.html)**（内置全部 11 位原作者 AI 含最新 \i/fablev2.js\、4 份规范文档与本地 3 秒沙盒自检器）；
+  - 分章节完整 Word 规则手册：**[AI对抗竞技场_完整规则手册.docx](arena-app/docs/AI对抗竞技场_完整规则手册.docx)**。
+
+### 快速启动竞技场后端（Node.js 20+）
+
+\\\ash
+cd arena-app
+npm install
+npm start
+# 浏览器访问 http://localhost:3100 （公网与 Docker 部署见 arena-app/DEPLOY.md）
+\\\
+
+---
 # LLM Tank Arena · 大模型坦克擂台
 
 一个 2D 迷宫坦克对战游戏。场上每辆坦克都由一个 AI 驾驶，而这些 AI 的代码是让不同的大模型按同一份题目写出来的。最多 9 辆坦克同场混战；你也可以自己下场，单挑任意一个参赛 AI。

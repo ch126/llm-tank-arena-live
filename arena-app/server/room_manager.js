@@ -1,0 +1,1151 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { Worker } = require('worker_threads');
+const { computeLineDiff } = require('./ai_sandbox');
+const {
+  getRoundWeight,
+  aggregateStandings,
+  computeHonors,
+  buildPlayerDiagnostic,
+} = require('./scoring');
+
+const WORKER_PATH = path.join(__dirname, 'sim_worker.js');
+const DATA_DIR = path.join(__dirname, '..', 'data', 'matches');
+const PACKED_WEAPONS = ['Default', 'Laser', 'FragBomb', 'GatlingGun', 'HomingMissile', 'DeathRay', 'Mines', 'RCMissile', 'WallBreaker', 'Tribullet'];
+const WEAPON_INDEX = Object.fromEntries(PACKED_WEAPONS.map((w, i) => [w, i]));
+
+function packGameForClient(header, gameResult) {
+  const seats = (header.players || []).map(p => p.seatId);
+  const packedFrames = (gameResult.frames || []).map(f => {
+    const tMap = new Map((f.tanks || []).map(t => [t.seatId, t]));
+    const tanksPacked = seats.map(sid => {
+      const t = tMap.get(sid);
+      if (!t) return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 99];
+      return [
+        t.x,
+        t.y,
+        t.a,
+        t.alive ? 1 : 0,
+        WEAPON_INDEX[t.weapon] ?? 0,
+        t.danger || 0,
+        t.kills || 0,
+        t.frame || 0,
+        t.keys || 0,
+        t.speed || 0,
+        t.minPx ?? 99,
+      ];
+    });
+    const powerupsPacked = (f.powerups || []).map(p => [
+      p[0],
+      p[1],
+      typeof p[2] === 'number' ? p[2] : (WEAPON_INDEX[p[2]] ?? 0),
+      p[3] || 0,
+    ]);
+    const arr = [
+      f.t,
+      tanksPacked,
+      f.bullets || [],
+      f.missiles || [],
+      f.mines || [],
+      powerupsPacked,
+      f.frags || [],
+      f.rays || [],
+      f.debris || [],
+    ];
+    if (f.wbLines && f.wbLines.length) arr.push(f.wbLines);
+    return arr;
+  });
+
+  return {
+    format: 'packed_v1',
+    fps: 30,
+    header,
+    seats,
+    weapons: PACKED_WEAPONS,
+    frames: packedFrames,
+    sfx: gameResult.sfxEvents || [],
+    killFeed: gameResult.killFeed || [],
+    events: gameResult.matchEvents || [],
+    wallSnapshots: gameResult.wallSnapshots || [],
+    standings: gameResult.standings || [],
+  };
+}
+
+function genCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 6; i++) out += chars[crypto.randomInt(chars.length)];
+  return out;
+}
+
+function genToken() {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+function runWorkerTask(type, payload, onProgress = null) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(WORKER_PATH);
+    const id = 1;
+    let settled = false;
+    worker.on('message', msg => {
+      if (settled) return;
+      if (msg && msg.progress) {
+        if (onProgress) onProgress(msg);
+        return;
+      }
+      settled = true;
+      worker.terminate().catch(() => {});
+      if (msg.ok) resolve(msg.result);
+      else reject(new Error(msg.error || 'Worker task error'));
+    });
+    worker.on('error', err => {
+      if (settled) return;
+      settled = true;
+      worker.terminate().catch(() => {});
+      reject(err);
+    });
+    worker.on('exit', code => {
+      if (!settled && code !== 0) {
+        settled = true;
+        reject(new Error(`Worker exited with code ${code}`));
+      }
+    });
+    worker.postMessage({ id, type, payload });
+  });
+}
+
+class RoomManager {
+  constructor(opts = {}) {
+    this.rooms = new Map();
+    this.sockets = new Map(); // roomCode -> Set<{ ws, token }>
+    this.disconnectGraceMs = Number.isFinite(Number(opts.disconnectGraceMs))
+      ? Math.max(20, Number(opts.disconnectGraceMs))
+      : 3000;
+    this.disconnectTimers = new Map(); // `${code}:${token}` -> Timeout
+  }
+
+  _clearDisconnectTimer(code, token) {
+    const key = `${code}:${token}`;
+    const timer = this.disconnectTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.disconnectTimers.delete(key);
+    }
+  }
+
+  _closeTokensSockets(code, token, closeCode = 4001, reason = 'Left room') {
+    const set = this.sockets.get(code);
+    if (!set) return;
+    for (const c of [...set]) {
+      if (c.token === token) {
+        set.delete(c);
+        try { c.ws.close(closeCode, reason); } catch (_) {}
+      }
+    }
+  }
+
+  destroy() {
+    for (const timer of this.disconnectTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.disconnectTimers.clear();
+    for (const room of this.rooms.values()) {
+      if (room.iterationTimer) {
+        clearTimeout(room.iterationTimer);
+        room.iterationTimer = null;
+      }
+    }
+  }
+
+  createRoom(opts = {}) {
+    let code = genCode();
+    while (this.rooms.has(code)) code = genCode();
+
+    const initialSeats = Math.max(2, Number(opts.initialSeats) || 4);
+    const iterMinRaw = Number(opts.iterationMinutes);
+    const iterationMinutes = Number.isFinite(iterMinRaw)
+      ? Math.max(0.01, Math.min(60, iterMinRaw))
+      : 60;
+    const maxGameSecRaw = Number(opts.maxGameSec);
+    const maxGameSec = Number.isFinite(maxGameSecRaw)
+      ? Math.max(5, Math.min(120, maxGameSecRaw))
+      : 120;
+    const gamesPerRoundRaw = Number(opts.gamesPerRound);
+    const gamesPerRound = Number.isFinite(gamesPerRoundRaw)
+      ? Math.max(1, Math.min(30, Math.round(gamesPerRoundRaw)))
+      : 10;
+
+    const hostToken = genToken();
+    const hostNickname = String(opts.nickname || '房主').trim().slice(0, 18) || '房主';
+
+    const seats = [];
+    for (let i = 1; i <= initialSeats; i++) {
+      seats.push(this._makeEmptySeat(i));
+    }
+    seats[0].playerToken = hostToken;
+    seats[0].nickname = hostNickname;
+    seats[0].tankName = `${hostNickname}-Tank`;
+    seats[0].isHost = true;
+    seats[0].shareSourceAfterMatch = opts.shareSourceAfterMatch === true;
+
+    const room = {
+      code,
+      createdAt: Date.now(),
+      baseSeed: crypto.randomInt(1000, 90000),
+      hostToken,
+      phase: 'LOBBY', // LOBBY | ROUND_RUNNING | ITERATING | FINISHED
+      currentRound: 1, // 1..4
+      maxRounds: 4,
+      gamesPerRound,
+      config: {
+        iterationMinutes,
+        maxGameSec,
+        powerupsOn: opts.powerupsOn !== false,
+        progressiveScoring: !!opts.progressiveScoring,
+        interGameDelayMs: Number.isFinite(Number(opts.interGameDelayMs)) ? Number(opts.interGameDelayMs) : 2200,
+      },
+      playbackSpeed: 1,
+      skipGameFlag: false,
+      iterationDeadline: null,
+      iterationTimer: null,
+      seats,
+      nextSeatId: initialSeats + 1,
+      spectators: new Map(), // token -> { nickname }
+      rounds: [], // [{ roundNo, games: [...] }]
+      activeRound: null, // live in-progress round for intra-round live standings
+      liveState: null, // current game snapshot header + last frame
+      honors: [],
+      archivePath: null,
+    };
+
+    this.rooms.set(code, room);
+    this.sockets.set(code, new Set());
+    return { room, token: hostToken, seatId: 1 };
+  }
+
+  _makeEmptySeat(seatId) {
+    return {
+      seatId,
+      playerToken: null,
+      isHost: false,
+      nickname: '',
+      tankName: `Tank #${seatId}`,
+      baseModel: 'Claude',
+      iterationNote: '',
+      currentVersion: 0,
+      versions: {}, // roundVersion (0..3) -> { version, code, baseModel, tankName, iterationNote, uploadedAt, diffStats, preflight }
+      preflight: null,
+      ready: false,
+      connected: false,
+      shareSourceAfterMatch: false,
+    };
+  }
+
+  getRoom(code) {
+    return this.rooms.get(String(code || '').trim().toUpperCase()) || null;
+  }
+
+  joinRoom(code, opts = {}) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在或已失效。');
+
+    const nickname = String(opts.nickname || '共创者').trim().slice(0, 18) || '共创者';
+    const reqToken = opts.token ? String(opts.token) : null;
+    const role = opts.role === 'spectator' ? 'spectator' : 'player';
+
+    if (reqToken) {
+      if (role !== 'spectator') {
+        const existing = room.seats.find(s => s.playerToken === reqToken);
+        if (existing) {
+          existing.connected = true;
+          if (opts.nickname) existing.nickname = nickname;
+          this.broadcastRoomState(room);
+          return { room, token: reqToken, role: 'player', seatId: existing.seatId };
+        }
+      }
+      if (role !== 'player' && room.spectators.has(reqToken)) {
+        return { room, token: reqToken, role: 'spectator', seatId: null };
+      }
+    }
+
+    if (role === 'spectator' || (room.phase !== 'LOBBY' && room.phase !== 'ITERATING')) {
+      const token = genToken();
+      room.spectators.set(token, { nickname });
+      this.broadcastRoomState(room);
+      return { room, token, role: 'spectator', seatId: null };
+    }
+
+    const empty = room.seats.find(s => !s.playerToken);
+    if (!empty) {
+      throw new Error('当前房间席位已满！请联系房主点击「+ 扩容席位」，或选择以观战身份进入。');
+    }
+
+    const token = genToken();
+    empty.playerToken = token;
+    empty.nickname = nickname;
+    empty.tankName = `${nickname}-Tank`;
+    empty.connected = true;
+    empty.shareSourceAfterMatch = opts.shareSourceAfterMatch === true;
+    if (!room.hostToken) {
+      empty.isHost = true;
+      room.hostToken = token;
+    }
+    this.broadcastRoomState(room);
+    return { room, token, role: 'player', seatId: empty.seatId };
+  }
+
+  leaveRoom(code, token) {
+    const room = this.getRoom(code);
+    if (!room || !token) return { ok: true, alreadyLeft: true };
+
+    this._clearDisconnectTimer(room.code, token);
+    this._closeTokensSockets(room.code, token, 4001, 'Left room');
+
+    if (room.spectators.has(token)) {
+      room.spectators.delete(token);
+      this.broadcastRoomState(room);
+      return { ok: true, role: 'spectator' };
+    }
+
+    const seatIdx = room.seats.findIndex(s => s.playerToken === token);
+    if (seatIdx >= 0) {
+      const seatId = room.seats[seatIdx].seatId;
+      const wasHost = room.seats[seatIdx].isHost || room.hostToken === token;
+      room.seats[seatIdx] = this._makeEmptySeat(seatId);
+
+      if (wasHost) {
+        const nextHost = room.seats.find(s => !!s.playerToken) || null;
+        if (nextHost) {
+          nextHost.isHost = true;
+          room.hostToken = nextHost.playerToken;
+        } else {
+          room.hostToken = null;
+        }
+      }
+
+      if (room.phase === 'ITERATING') {
+        this._checkAutoStartOnAllReady(room);
+      }
+      this.broadcastRoomState(room);
+      return { ok: true, role: 'player', seatId };
+    }
+
+    return { ok: true, alreadyLeft: true };
+  }
+
+  adjustCapacity(code, token, newCapacityRaw) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    if (token !== room.hostToken) throw new Error('仅房主可以调整房间人数。');
+    if (room.phase !== 'LOBBY' && room.phase !== 'ITERATING') {
+      throw new Error('战斗进行中暂不可调整席位人数，请等本轮结束。');
+    }
+
+    const occupiedCount = room.seats.filter(s => !!s.playerToken).length;
+    const minAllowed = Math.max(2, occupiedCount);
+    const target = Number(newCapacityRaw);
+    if (!Number.isInteger(target) || target < 2) {
+      throw new Error('房间人数至少为 2 人。');
+    }
+    if (target < occupiedCount) {
+      throw new Error(`缩减人数不能小于当前房间内已有选手数（${occupiedCount} 人）。`);
+    }
+    if (target < minAllowed) {
+      throw new Error(`房间人数不能少于 ${minAllowed} 人。`);
+    }
+
+    if (target > room.seats.length) {
+      const toAdd = target - room.seats.length;
+      for (let i = 0; i < toAdd; i++) {
+        room.seats.push(this._makeEmptySeat(room.nextSeatId++));
+      }
+    } else if (target < room.seats.length) {
+      let toRemove = room.seats.length - target;
+      for (let i = room.seats.length - 1; i >= 0 && toRemove > 0; i--) {
+        if (!room.seats[i].playerToken) {
+          room.seats.splice(i, 1);
+          toRemove--;
+        }
+      }
+    }
+
+    this.broadcastRoomState(room);
+    return room.seats.length;
+  }
+
+  async uploadAndPreflight(code, token, payload) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    if (room.phase !== 'LOBBY' && room.phase !== 'ITERATING') {
+      throw new Error('当前正在对战中，无法上传代码。');
+    }
+
+    const seat = room.seats.find(s => s.playerToken === token);
+    if (!seat) throw new Error('观战席无法上传参战代码。');
+
+    const targetVer = room.currentRound - 1; // R1 -> v0, R2 -> v1, R3 -> v2, R4 -> v3
+    const tankName = String(payload.tankName || seat.tankName || `Tank #${seat.seatId}`).trim().slice(0, 22);
+    const baseModel = String(payload.baseModel || seat.baseModel || 'Custom').trim().slice(0, 24);
+    const iterationNote = String(payload.iterationNote || '').trim().slice(0, 160);
+    const srcCode = String(payload.code || '');
+
+    const report = await runWorkerTask('preflight', { code: srcCode });
+
+    seat.tankName = tankName || seat.tankName;
+    seat.baseModel = baseModel || seat.baseModel;
+    seat.iterationNote = iterationNote;
+
+    if (!report.ok) {
+      seat.preflight = report;
+      seat.ready = false;
+      this.broadcastRoomState(room);
+      return report;
+    }
+
+    const prevVer = targetVer > 0 ? (seat.versions[targetVer - 1] || this._latestVersion(seat)) : null;
+    const diffStats = computeLineDiff(prevVer ? prevVer.code : null, srcCode);
+
+    seat.currentVersion = targetVer;
+    seat.preflight = report;
+    seat.versions[targetVer] = {
+      version: targetVer,
+      code: srcCode,
+      tankName: seat.tankName,
+      baseModel: seat.baseModel,
+      iterationNote: seat.iterationNote || (targetVer === 0 ? '初版出战代码' : `第 ${targetVer} 次迭代`),
+      uploadedAt: new Date().toISOString(),
+      diffStats,
+      preflight: report,
+    };
+    seat.ready = false;
+
+    this.broadcastRoomState(room);
+    return { ...report, version: targetVer, diffStats };
+  }
+
+  usePreviousVersion(code, token, meta = {}) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    if (room.phase !== 'ITERATING') throw new Error('仅轮间迭代期支持沿用上一版。');
+    const seat = room.seats.find(s => s.playerToken === token);
+    if (!seat) throw new Error('未找到选手席位。');
+
+    const prev = this._latestVersion(seat);
+    if (!prev) throw new Error('没有可沿用的上一版代码。');
+
+    const targetVer = room.currentRound - 1;
+    if (meta.tankName) seat.tankName = String(meta.tankName).trim().slice(0, 22);
+    if (meta.baseModel) seat.baseModel = String(meta.baseModel).trim().slice(0, 24);
+    seat.iterationNote = String(meta.iterationNote || `沿用 v${prev.version} 未作改动`).trim().slice(0, 160);
+    seat.currentVersion = targetVer;
+    seat.preflight = prev.preflight;
+    seat.versions[targetVer] = {
+      version: targetVer,
+      code: prev.code,
+      tankName: seat.tankName,
+      baseModel: seat.baseModel,
+      iterationNote: seat.iterationNote,
+      uploadedAt: new Date().toISOString(),
+      diffStats: { added: 0, removed: 0, label: '沿用上版 (+0/-0)' },
+      preflight: prev.preflight,
+    };
+    seat.ready = true;
+    this.broadcastRoomState(room);
+    this._checkAutoStartOnAllReady(room);
+  }
+
+  setReady(code, token, readyFlag, meta = {}) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    if (room.phase !== 'LOBBY' && room.phase !== 'ITERATING') {
+      throw new Error('仅备战室或迭代期可以切换准备状态。');
+    }
+    const seat = room.seats.find(s => s.playerToken === token);
+    if (!seat) throw new Error('未找到选手席位。');
+
+    if (meta.tankName) seat.tankName = String(meta.tankName).trim().slice(0, 22);
+    if (meta.baseModel) seat.baseModel = String(meta.baseModel).trim().slice(0, 24);
+    if (meta.iterationNote !== undefined) seat.iterationNote = String(meta.iterationNote).trim().slice(0, 160);
+
+    const targetVer = room.currentRound - 1;
+    if (readyFlag) {
+      if (!seat.versions[targetVer] || !seat.versions[targetVer].preflight?.ok) {
+        throw new Error(`请先上传通过预检的 v${targetVer} 算法代码后再点「准备」。`);
+      }
+      seat.versions[targetVer].tankName = seat.tankName;
+      seat.versions[targetVer].baseModel = seat.baseModel;
+      seat.versions[targetVer].iterationNote = seat.iterationNote || seat.versions[targetVer].iterationNote;
+    }
+
+    seat.ready = !!readyFlag;
+    this.broadcastRoomState(room);
+    if (seat.ready && room.phase === 'ITERATING') {
+      this._checkAutoStartOnAllReady(room);
+    }
+  }
+
+  _checkAutoStartOnAllReady(room) {
+    const occupied = room.seats.filter(s => !!s.playerToken);
+    if (occupied.length >= 2 && occupied.every(s => s.ready)) {
+      // All co-creators finished iterating early; host can click start or auto-notify
+      this.broadcastEvent(room, { type: 'all_ready', roundNo: room.currentRound });
+    }
+  }
+
+  _latestVersion(seat) {
+    const keys = Object.keys(seat.versions).map(Number).sort((a, b) => b - a);
+    return keys.length ? seat.versions[keys[0]] : null;
+  }
+
+  async startRound(code, token, opts = {}) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    if (token !== room.hostToken && !opts.fromTimer) {
+      throw new Error('仅房主可以开始战斗。');
+    }
+    if (room.phase !== 'LOBBY' && room.phase !== 'ITERATING') {
+      throw new Error('当前已在战斗或已完赛。');
+    }
+
+    const occupied = room.seats.filter(s => !!s.playerToken);
+    if (occupied.length < 2) {
+      throw new Error('至少需要 2 名选手入座并准备才能开始战斗。');
+    }
+
+    const targetVer = room.currentRound - 1;
+    if (room.phase === 'LOBBY') {
+      const notReady = occupied.filter(s => !s.ready || !s.versions[0]);
+      if (notReady.length) {
+        throw new Error(`仍有选手未完成第 1 轮代码上传与准备：${notReady.map(s => s.nickname).join('、')}`);
+      }
+    } else if (room.phase === 'ITERATING') {
+      // Carry over prior code for anyone who timed out or host forced start
+      for (const s of occupied) {
+        if (!s.versions[targetVer]) {
+          const prev = this._latestVersion(s);
+          if (!prev) throw new Error(`选手 ${s.nickname} 缺少可用代码。`);
+          s.currentVersion = targetVer;
+          s.versions[targetVer] = {
+            version: targetVer,
+            code: prev.code,
+            tankName: s.tankName,
+            baseModel: s.baseModel,
+            iterationNote: '超时自动沿用上一版',
+            uploadedAt: new Date().toISOString(),
+            diffStats: { added: 0, removed: 0, label: '沿用上版 (+0/-0)' },
+            preflight: prev.preflight,
+          };
+        }
+        s.ready = true;
+      }
+    }
+
+    if (room.iterationTimer) {
+      clearTimeout(room.iterationTimer);
+      room.iterationTimer = null;
+    }
+    room.iterationDeadline = null;
+    room.phase = 'ROUND_RUNNING';
+    this.broadcastRoomState(room);
+
+    // Run round asynchronously while returning HTTP response promptly
+    this._executeRoundLoop(room).catch(err => {
+      console.error(`Room ${room.code} round ${room.currentRound} failed:`, err);
+      room.phase = room.currentRound === 1 ? 'LOBBY' : 'ITERATING';
+      this.broadcastEvent(room, { type: 'error', message: `本轮调度异常：${err.message}` });
+      this.broadcastRoomState(room);
+    });
+  }
+
+  async _executeRoundLoop(room) {
+    const roundNo = room.currentRound;
+    const occupied = room.seats.filter(s => !!s.playerToken);
+    const targetVer = roundNo - 1;
+    const roundWeight = getRoundWeight(roundNo, room.config.progressiveScoring);
+
+    const playersPayload = occupied.map(s => {
+      const ver = s.versions[targetVer] || this._latestVersion(s);
+      return {
+        seatId: s.seatId,
+        tankName: s.tankName,
+        baseModel: s.baseModel,
+        version: ver.version,
+        code: ver.code,
+      };
+    });
+
+    const jobs = new Map();
+    const startGameJob = gNo => {
+      if (gNo > room.gamesPerRound || jobs.has(gNo)) return jobs.get(gNo);
+      const seed = room.baseSeed + roundNo * 97 + gNo * 13;
+      const job = { done: false, promise: null };
+      job.promise = runWorkerTask(
+        'runGame',
+        {
+          seed,
+          roundNo,
+          gameNo: gNo,
+          powerupsOn: room.config.powerupsOn,
+          roundWeight,
+          maxGameSec: room.config.maxGameSec,
+          players: playersPayload,
+        },
+        p => {
+          if (room._waitingGameNo === gNo) {
+            this.broadcastEvent(room, {
+              type: 'game_progress',
+              roundNo,
+              gameNo: gNo,
+              totalGames: room.gamesPerRound,
+              simSec: p.simSec,
+              maxGameSec: p.maxGameSec,
+            });
+          }
+        }
+      ).then(res => {
+        job.done = true;
+        return res;
+      });
+      // Prevent unhandled rejection before this job is awaited in order
+      job.promise.catch(() => {});
+      jobs.set(gNo, job);
+      return job;
+    };
+
+    // Keep up to 2 parallel worker threads busy on the 2-vCPU ECS ahead of playback
+    startGameJob(1);
+    if (room.gamesPerRound >= 2) startGameJob(2);
+
+    const roundGames = [];
+    room.activeRound = { roundNo, weight: roundWeight, games: roundGames };
+
+    try {
+      for (let gameNo = 1; gameNo <= room.gamesPerRound; gameNo++) {
+        room.skipGameFlag = false;
+        const curJob = startGameJob(gameNo);
+        if (!curJob.done) {
+          room._waitingGameNo = gameNo;
+          this.broadcastEvent(room, {
+            type: 'game_preparing',
+            roundNo,
+            gameNo,
+            totalGames: room.gamesPerRound,
+          });
+        }
+        const gameResult = await curJob.promise;
+        room._waitingGameNo = 0;
+        jobs.delete(gameNo);
+
+        // Immediately precompute the next upcoming slot so 2 games stay pipelined ahead
+        if (gameNo + 1 <= room.gamesPerRound) startGameJob(gameNo + 1);
+        if (gameNo + 2 <= room.gamesPerRound) startGameJob(gameNo + 2);
+
+        const priorStandings = aggregateStandings(occupied, [...room.rounds, room.activeRound]);
+        const priorScores = Object.fromEntries(priorStandings.map(s => [s.seatId, s.totalScore]));
+
+        const gameHeader = {
+          roundNo,
+          gameNo,
+          totalGames: room.gamesPerRound,
+          seed: gameResult.seed,
+          cols: gameResult.cols,
+          rows: gameResult.rows,
+          board: gameResult.board,
+          walls: gameResult.walls,
+          rosterColors: gameResult.rosterColors,
+          durationSec: gameResult.durationSec,
+          timedOut: gameResult.timedOut,
+          maxGameSec: room.config.maxGameSec,
+          roundWeight,
+          priorScores,
+          players: playersPayload.map(p => ({
+            seatId: p.seatId,
+            tankName: p.tankName,
+            baseModel: p.baseModel,
+            version: p.version,
+          })),
+        };
+
+        const now = Date.now();
+        room.liveState = {
+          header: gameHeader,
+          gameResult,
+          packedCache: null,
+          fps: 30,
+          totalFrames: gameResult.frames.length,
+          anchorFrame: 0,
+          anchorServerMs: now,
+          speed: Math.max(1, Number(room.playbackSpeed) || 1),
+          frame: gameResult.frames[0] || null,
+        };
+        this.broadcastEvent(room, {
+          type: 'game_init',
+          data: gameHeader,
+          sync: this._buildLiveSync(room),
+        });
+
+        if (gameResult.frames.length) {
+          this.broadcastEvent(room, {
+            type: 'game_frame',
+            roundNo: gameResult.roundNo,
+            gameNo: gameResult.gameNo,
+            frameIdx: 0,
+            totalFrames: gameResult.frames.length,
+            frame: gameResult.frames[0],
+          });
+        }
+
+        await this._waitPlaybackSynced(room, gameResult);
+
+        gameResult.players = gameHeader.players;
+        gameResult.priorScores = priorScores;
+        roundGames.push(gameResult);
+
+        const liveStandings = aggregateStandings(occupied, [...room.rounds, room.activeRound]).map(s => ({
+          seatId: s.seatId,
+          overallRank: s.overallRank,
+          totalScore: s.totalScore,
+          kills: s.kills,
+          deaths: s.deaths,
+          wins: s.wins,
+        }));
+
+        const gameSummary = {
+          roundNo,
+          gameNo,
+          seed: gameResult.seed,
+          durationSec: gameResult.durationSec,
+          timedOut: gameResult.timedOut,
+          winnerId: gameResult.winnerId,
+          standings: gameResult.standings,
+          liveStandings,
+          killFeed: gameResult.killFeed,
+          events: gameResult.matchEvents || [],
+          playerStats: gameResult.playerStats,
+        };
+        this.broadcastEvent(room, { type: 'game_end', data: gameSummary });
+
+        if (room.config.interGameDelayMs > 0) {
+          await new Promise(r => setTimeout(r, room.config.interGameDelayMs));
+        }
+      }
+    } finally {
+      room.activeRound = null;
+    }
+
+    room.liveState = null;
+    room.rounds.push({ roundNo, weight: roundWeight, games: roundGames });
+
+    if (roundNo < room.maxRounds) {
+      room.currentRound = roundNo + 1;
+      room.phase = 'ITERATING';
+      for (const s of occupied) {
+        s.ready = false;
+      }
+      const ms = Math.round(room.config.iterationMinutes * 60 * 1000);
+      room.iterationDeadline = Date.now() + ms;
+      room.iterationTimer = setTimeout(() => {
+        if (room.phase === 'ITERATING' && room.currentRound === roundNo + 1) {
+          this.startRound(room.code, room.hostToken, { fromTimer: true }).catch(() => {});
+        }
+      }, ms);
+
+      this.broadcastEvent(room, {
+        type: 'round_complete',
+        completedRound: roundNo,
+        nextRound: room.currentRound,
+        iterationDeadline: room.iterationDeadline,
+      });
+      this.broadcastRoomState(room);
+    } else {
+      room.phase = 'FINISHED';
+      const standings = aggregateStandings(occupied, room.rounds);
+      room.honors = computeHonors(standings, room.rounds);
+      this._saveMatchArchive(room, standings);
+      this.broadcastEvent(room, {
+        type: 'match_complete',
+        standings,
+        honors: room.honors,
+      });
+      this.broadcastRoomState(room);
+    }
+  }
+
+  _buildLiveSync(room) {
+    const ls = room.liveState;
+    if (!ls || !ls.header) return null;
+    return {
+      roundNo: ls.header.roundNo,
+      gameNo: ls.header.gameNo,
+      totalFrames: ls.totalFrames,
+      fps: ls.fps || 30,
+      speed: ls.speed || 1,
+      anchorFrame: ls.anchorFrame || 0,
+      anchorServerMs: ls.anchorServerMs || Date.now(),
+      serverNow: Date.now(),
+      liveUrl: `/api/rooms/${room.code}/live-game?round=${ls.header.roundNo}&game=${ls.header.gameNo}`,
+    };
+  }
+
+  _currentPlaybackFrame(ls, now = Date.now()) {
+    if (!ls) return 0;
+    const elapsedSec = Math.max(0, (now - ls.anchorServerMs) / 1000);
+    return ls.anchorFrame + elapsedSec * (ls.fps || 30) * (ls.speed || 1);
+  }
+
+  async _waitPlaybackSynced(room, gameResult) {
+    const frames = gameResult.frames || [];
+    const lastIdx = Math.max(0, frames.length - 1);
+
+    while (!room.skipGameFlag && room.liveState) {
+      const curIdx = this._currentPlaybackFrame(room.liveState);
+      if (curIdx >= lastIdx) break;
+      room.liveState.frame = frames[Math.min(lastIdx, Math.floor(curIdx))];
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    if (frames.length) {
+      const last = frames[lastIdx];
+      if (room.liveState) room.liveState.frame = last;
+      this.broadcastEvent(room, {
+        type: 'game_frame',
+        roundNo: gameResult.roundNo,
+        gameNo: gameResult.gameNo,
+        frameIdx: lastIdx,
+        totalFrames: frames.length,
+        frame: last,
+      });
+    }
+  }
+
+  _saveMatchArchive(room, standings) {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      const file = path.join(DATA_DIR, `match_${room.code}_${ts}.json`);
+      const payload = {
+        roomCode: room.code,
+        createdAt: new Date(room.createdAt).toISOString(),
+        finishedAt: new Date().toISOString(),
+        config: room.config,
+        standings,
+        honors: room.honors,
+        roundsSummary: room.rounds.map(r => ({
+          roundNo: r.roundNo,
+          weight: r.weight,
+          games: r.games.map(g => ({
+            gameNo: g.gameNo,
+            seed: g.seed,
+            cols: g.cols,
+            rows: g.rows,
+            durationSec: g.durationSec,
+            timedOut: g.timedOut,
+            winnerId: g.winnerId,
+            standings: g.standings,
+            killFeed: g.killFeed,
+          })),
+        })),
+      };
+      fs.writeFileSync(file, JSON.stringify(payload, null, 2), 'utf8');
+      room.archivePath = file;
+    } catch (e) {
+      console.warn('Failed to write match archive:', e.message);
+    }
+  }
+
+  setPlaybackControl(code, token, { speed, skipGame }) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    if (token !== room.hostToken) throw new Error('仅房主可以调整播放倍速或跳过动画。');
+    if (speed != null && [1, 2, 4, 8].includes(Number(speed))) {
+      const nextSpeed = Number(speed);
+      room.playbackSpeed = nextSpeed;
+      if (room.liveState) {
+        const now = Date.now();
+        const cur = this._currentPlaybackFrame(room.liveState, now);
+        room.liveState.anchorFrame = Math.min(Math.max(0, (room.liveState.totalFrames || 1) - 1), cur);
+        room.liveState.anchorServerMs = now;
+        room.liveState.speed = nextSpeed;
+        this.broadcastEvent(room, { type: 'playback_sync', ...this._buildLiveSync(room) });
+      }
+      this.broadcastRoomState(room);
+    }
+    if (skipGame) {
+      room.skipGameFlag = true;
+    }
+  }
+
+  _buildReplayHeader(room, g) {
+    return {
+      roundNo: g.roundNo,
+      gameNo: g.gameNo,
+      totalGames: room.gamesPerRound,
+      seed: g.seed,
+      cols: g.cols,
+      rows: g.rows,
+      board: g.board,
+      walls: g.walls,
+      rosterColors: g.rosterColors,
+      durationSec: g.durationSec,
+      timedOut: g.timedOut,
+      maxGameSec: room.config.maxGameSec,
+      roundWeight: getRoundWeight(g.roundNo, room.config.progressiveScoring),
+      priorScores: g.priorScores || {},
+      players: Array.isArray(g.players) && g.players.length
+        ? g.players
+        : room.seats
+            .filter(s => !!s.playerToken)
+            .map(s => ({
+              seatId: s.seatId,
+              tankName: s.tankName,
+              baseModel: s.baseModel,
+              version: Math.min(s.currentVersion, g.roundNo - 1),
+            })),
+    };
+  }
+
+  getLiveOrReplayPack(code, roundNo, gameNo) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    const rNo = Number(roundNo);
+    const gNo = Number(gameNo);
+
+    if (room.liveState?.header && room.liveState.header.roundNo === rNo && room.liveState.header.gameNo === gNo) {
+      if (!room.liveState.packedCache) {
+        room.liveState.packedCache = packGameForClient(room.liveState.header, room.liveState.gameResult);
+      }
+      return room.liveState.packedCache;
+    }
+
+    const r = room.rounds.find(x => x.roundNo === rNo);
+    if (!r) throw new Error(`第 ${rNo} 轮第 ${gNo} 局暂不可用。`);
+    const g = r.games.find(x => x.gameNo === gNo);
+    if (!g) throw new Error(`未找到第 ${gNo} 局录像。`);
+    if (!g._packedCache) {
+      g._packedCache = packGameForClient(this._buildReplayHeader(room, g), g);
+    }
+    return g._packedCache;
+  }
+
+  getGameReplay(code, roundNo, gameNo) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    const r = room.rounds.find(x => x.roundNo === Number(roundNo));
+    if (!r) throw new Error(`第 ${roundNo} 轮尚未结束。`);
+    const g = r.games.find(x => x.gameNo === Number(gameNo));
+    if (!g) throw new Error(`未找到第 ${gameNo} 局录像。`);
+    return {
+      header: this._buildReplayHeader(room, g),
+      frames: g.frames,
+      sfx: g.sfxEvents || [],
+      standings: g.standings,
+      killFeed: g.killFeed,
+    };
+  }
+
+  getDiagnostic(code, token, roundNo) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    const seat = room.seats.find(s => s.playerToken === token);
+    if (!seat) throw new Error('仅本场参战选手可获取专属战报诊断包。');
+    return buildPlayerDiagnostic(room, Number(roundNo), seat.seatId);
+  }
+
+  getPostMatchAudit(code, token) {
+    const room = this.getRoom(code);
+    if (!room) throw new Error('房间不存在。');
+    if (room.phase !== 'FINISHED') {
+      throw new Error('为严格保证比赛公平性，源码对照审计仅在全 4 轮比赛彻底结束后才解锁！');
+    }
+    const isMember = room.seats.some(s => s.playerToken === token) || room.spectators.has(token);
+    if (!isMember) throw new Error('仅本场成员可查看赛后源码。');
+
+    return room.seats
+      .filter(s => !!s.playerToken)
+      .map(s => {
+        const consented = s.shareSourceAfterMatch === true;
+        return {
+          seatId: s.seatId,
+          nickname: s.nickname,
+          tankName: s.tankName,
+          baseModel: s.baseModel,
+          shareSourceAfterMatch: consented,
+          versions: Object.values(s.versions)
+            .sort((a, b) => a.version - b.version)
+            .map(v => {
+              const entry = {
+                version: v.version,
+                uploadedAt: v.uploadedAt,
+                iterationNote: v.iterationNote,
+                diffStats: v.diffStats,
+                avgMs: v.preflight?.avgMs,
+              };
+              if (consented) entry.code = v.code;
+              return entry;
+            }),
+        };
+      });
+  }
+
+  serializeRoomState(room, viewerToken = null) {
+    const occupied = room.seats.filter(s => !!s.playerToken);
+    const allRounds = room.activeRound ? [...room.rounds, room.activeRound] : room.rounds;
+    const standings = aggregateStandings(occupied, allRounds);
+    const mySeat = viewerToken ? room.seats.find(s => s.playerToken === viewerToken) : null;
+
+    return {
+      code: room.code,
+      phase: room.phase,
+      currentRound: room.currentRound,
+      maxRounds: room.maxRounds,
+      gamesPerRound: room.gamesPerRound,
+      seatCapacity: room.seats.length,
+      occupiedCount: occupied.length,
+      spectatorCount: room.spectators.size,
+      config: room.config,
+      playbackSpeed: room.playbackSpeed,
+      iterationDeadline: room.iterationDeadline,
+      serverNow: Date.now(),
+      isHost: !!viewerToken && viewerToken === room.hostToken,
+      mySeatId: mySeat ? mySeat.seatId : null,
+      seats: room.seats.map(s => ({
+        seatId: s.seatId,
+        occupied: !!s.playerToken,
+        isHost: s.isHost,
+        nickname: s.nickname,
+        tankName: s.tankName,
+        baseModel: s.baseModel,
+        iterationNote: s.iterationNote,
+        currentVersion: s.currentVersion,
+        hasCurrentRoundCode: !!s.versions[room.currentRound - 1],
+        diffLabel: s.versions[room.currentRound - 1]?.diffStats?.label || (s.versions[s.currentVersion]?.diffStats?.label || ''),
+        preflight: s.preflight
+          ? {
+              ok: s.preflight.ok,
+              avgMs: s.preflight.avgMs,
+              maxMs: s.preflight.maxMs,
+              adapterType: s.preflight.adapterType,
+              codeLines: s.preflight.codeLines,
+              error: s.preflight.error,
+              warnings: s.preflight.warnings,
+            }
+          : null,
+        ready: s.ready,
+        connected: s.connected,
+        shareSourceAfterMatch: !!s.shareSourceAfterMatch,
+      })),
+      completedRounds: room.rounds.map(r => ({
+        roundNo: r.roundNo,
+        weight: r.weight,
+        games: r.games.map(g => ({
+          gameNo: g.gameNo,
+          seed: g.seed,
+          cols: g.cols,
+          rows: g.rows,
+          durationSec: g.durationSec,
+          timedOut: g.timedOut,
+          winnerId: g.winnerId,
+          standings: g.standings,
+        })),
+      })),
+      standings,
+      honors: room.honors,
+      liveHeader: room.liveState?.header || null,
+    };
+  }
+
+  attachSocket(code, token, ws) {
+    const room = this.getRoom(code);
+    if (!room) {
+      ws.close(4004, 'Room not found');
+      return;
+    }
+    const seat = room.seats.find(s => s.playerToken === token);
+    const isSpectator = room.spectators.has(token);
+    if (!seat && !isSpectator) {
+      ws.close(4001, 'Session ended');
+      return;
+    }
+
+    this._clearDisconnectTimer(room.code, token);
+    const set = this.sockets.get(room.code);
+    const client = { ws, token };
+    set.add(client);
+
+    if (seat) {
+      seat.connected = true;
+      this.broadcastRoomState(room);
+    } else {
+      ws.send(JSON.stringify({ type: 'room_state', data: this.serializeRoomState(room, token) }));
+    }
+
+    if (room.liveState?.header) {
+      ws.send(JSON.stringify({
+        type: 'game_init',
+        data: room.liveState.header,
+        sync: this._buildLiveSync(room),
+      }));
+      if (room.liveState.frame) {
+        ws.send(JSON.stringify({
+          type: 'game_frame',
+          roundNo: room.liveState.header.roundNo,
+          gameNo: room.liveState.header.gameNo,
+          frameIdx: 0,
+          totalFrames: room.liveState.totalFrames || 1,
+          frame: room.liveState.frame,
+        }));
+      }
+    }
+
+    ws.on('close', () => {
+      set.delete(client);
+      if ([...set].some(c => c.token === token)) return;
+
+      const curSeat = room.seats.find(s => s.playerToken === token);
+      const curSpec = room.spectators.has(token);
+      if (!curSeat && !curSpec) return;
+
+      if (curSeat) {
+        curSeat.connected = false;
+        this.broadcastRoomState(room);
+      }
+
+      const key = `${room.code}:${token}`;
+      this._clearDisconnectTimer(room.code, token);
+      const timer = setTimeout(() => {
+        this.disconnectTimers.delete(key);
+        const activeSet = this.sockets.get(room.code);
+        if (activeSet && [...activeSet].some(c => c.token === token)) return;
+        this.leaveRoom(room.code, token);
+      }, this.disconnectGraceMs);
+      if (timer.unref) timer.unref();
+      this.disconnectTimers.set(key, timer);
+    });
+  }
+
+  broadcastRoomState(room) {
+    const set = this.sockets.get(room.code);
+    if (!set) return;
+    for (const c of set) {
+      if (c.ws.readyState === 1) {
+        c.ws.send(JSON.stringify({ type: 'room_state', data: this.serializeRoomState(room, c.token) }));
+      }
+    }
+  }
+
+  broadcastEvent(room, msg) {
+    const set = this.sockets.get(room.code);
+    if (!set) return;
+    const raw = JSON.stringify(msg);
+    for (const c of set) {
+      if (c.ws.readyState === 1) {
+        c.ws.send(raw);
+      }
+    }
+  }
+}
+
+module.exports = { RoomManager };

@@ -2,4 +2,9 @@
 .env.*
 .DS_Store
 node_modules/
+arena-app/node_modules/
+arena-app/data/
 *.log
+*.bak
+build/
+dist/

@@ -1,0 +1,15 @@
+services:
+  arena:
+    build:
+      context: ..
+      dockerfile: arena-app/Dockerfile
+    container_name: llm-tank-arena-live
+    restart: unless-stopped
+    ports:
+      - "3100:8080"
+    environment:
+      - PORT=8080
+      # 可选：设置建房口令，留空则任何人可建房
+      - ARENA_PASSCODE=
+    volumes:
+      - ./data:/app/data

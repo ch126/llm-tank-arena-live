@@ -1,0 +1,2002 @@
+(function () {
+  'use strict';
+
+  const $ = id => document.getElementById(id);
+
+  const state = {
+    code: null,
+    token: null,
+    role: 'player',
+    room: null,
+    ws: null,
+    liveHeader: null,
+    liveFrame: null,
+    killFeed: [],
+    feedEvents: [],
+    replayMode: false,
+    replayTimer: null,
+    latestDiagnostic: null,
+    timerInterval: null,
+    currentDocMarkdown: '',
+    sortMode: 'total',     // 'total' | 'game'
+    bannerEnabled: true,
+    localPackCache: new Map(),    // `${roundNo}:${gameNo}` -> packed_v1 JSON cached from live playback
+    localSummaryCache: new Map(), // `${roundNo}:${gameNo}` -> game_end summary
+  };
+
+  const player = {
+    active: false,
+    paused: false,
+    isReplay: false,
+    gameKey: '',
+    pack: null,
+    unpacked: [],
+    sfx: [],
+    sfxCursor: 0,
+    eventsAll: [],
+    eventCursor: 0,
+    wallSnapshots: [],
+    wallSnapCursor: 0,
+    activeWalls: null,
+    wallVer: 0,
+    anchorFrame: 0,
+    anchorMs: 0,
+    serverOffsetMs: 0,
+    speed: 1,
+    fps: 30,
+    rafId: null,
+    lastRafMs: 0,
+    telHeaderKey: '',
+    telNodes: new Map(),
+    lastSortSig: '',
+  };
+
+  function stopPlayerLoop() {
+    player.active = false;
+    if (player.rafId != null) {
+      cancelAnimationFrame(player.rafId);
+      player.rafId = null;
+    }
+  }
+
+  function toast(msg, isErr = false) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.style.borderColor = isErr ? '#f43f5e' : '#38bdf8';
+    el.classList.remove('hidden');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.add('hidden'), 3600);
+  }
+
+  async function copyText(text) {
+    const value = String(text ?? '');
+    if (!value) throw new Error('暂无可复制的内容');
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch (_) {}
+    }
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    if (typeof ta.setSelectionRange === 'function') {
+      ta.setSelectionRange(0, value.length);
+    }
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch (_) {}
+    document.body.removeChild(ta);
+    if (!ok) {
+      throw new Error('浏览器限制剪贴板权限，请手动全选复制');
+    }
+    return true;
+  }
+
+  function showHighlightBanner(text, borderColor = '#fbbf24') {
+    const el = $('highlightToastBar');
+    if (!el || !state.bannerEnabled) return;
+    el.textContent = text;
+    el.style.borderColor = borderColor;
+    el.classList.remove('hidden');
+    clearTimeout(showHighlightBanner._t);
+    showHighlightBanner._t = setTimeout(() => el.classList.add('hidden'), 1800);
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: { 'Content-Type': 'application/json' },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+    return data;
+  }
+
+  function showView(name) {
+    ['viewEntry', 'viewLobby', 'viewMatch', 'viewResults'].forEach(v => $(v).classList.add('hidden'));
+    $(name).classList.remove('hidden');
+  }
+
+  function clearSavedSession(code) {
+    try {
+      if (code) localStorage.removeItem(`arena_${code}`);
+      localStorage.removeItem('arena_last_code');
+    } catch (_) {}
+  }
+
+  function resetToEntryView(message) {
+    stopPlayerLoop();
+    clearInterval(state.replayTimer);
+    clearInterval(state.timerInterval);
+    clearTimeout(showHighlightBanner._t);
+    $('highlightToastBar')?.classList.add('hidden');
+    state.code = null;
+    state.token = null;
+    state.role = 'player';
+    state.room = null;
+    state.liveHeader = null;
+    state.liveFrame = null;
+    state.killFeed = [];
+    state.feedEvents = [];
+    state.replayMode = false;
+    state.latestDiagnostic = null;
+    state.localPackCache.clear();
+    state.localSummaryCache.clear();
+    state.ws = null;
+    $('roomHeaderInfo').classList.add('hidden');
+    $('btnLeaveRoom').classList.add('hidden');
+    $('joinCode').value = '';
+    try {
+      if (location.search) history.replaceState(null, '', location.pathname);
+    } catch (_) {}
+    showView('viewEntry');
+    if (message) toast(message);
+  }
+
+  function renderMarkdownBasic(md) {
+    const esc = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const blocks = [];
+    let raw = esc(md).replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+      const idx = blocks.length;
+      blocks.push(`<pre><code>${code}</code></pre>`);
+      return `@@BLOCK_${idx}@@`;
+    });
+
+    const lines = raw.split(/\r?\n/);
+    const html = [];
+    let inTable = false;
+    let listTag = '';
+
+    const closeAll = () => {
+      if (inTable) { html.push('</tbody></table>'); inTable = false; }
+      if (listTag) { html.push(`</${listTag}>`); listTag = ''; }
+    };
+
+    const inline = s => s
+      .replace(/\*\*`([^`\n]+)`\*\*/g, '<strong><code>$1</code></strong>')
+      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(?<!\*)\*(?!\s|\*)([^*\n]+?)(?<!\s)\*(?!\*)/g, '<em>$1</em>');
+
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const trimmed = l.trim();
+      if (/^@@BLOCK_\d+@@$/.test(trimmed)) {
+        closeAll();
+        html.push(blocks[Number(trimmed.slice(8, -2))]);
+        continue;
+      }
+      if (/^\$\$.+\$\$$/.test(trimmed)) {
+        closeAll();
+        if (trimmed.includes('Kills') && trimmed.includes('Suicides')) {
+          html.push('<div class="formula-box">单局原始分 = 3.0 × Kills + 4.0 × [(N − Rank) / (N − 1)]<sup>1.5</sup> × k<sub>timeout</sub> + 2.0 × (T<sub>alive</sub> / T<sub>game</sub>) − 1.0 × Dead − 1.5 × Suicides</div>');
+        } else {
+          html.push(`<div class="formula-box">${trimmed.slice(2, -2)}</div>`);
+        }
+        continue;
+      }
+      if (/^\|.*\|$/.test(trimmed)) {
+        if (listTag) { html.push(`</${listTag}>`); listTag = ''; }
+        const cells = trimmed.slice(1, -1).split('|').map(c => c.trim());
+        if (cells.every(c => /^:?-{2,}:?$/.test(c))) continue;
+        if (!inTable) {
+          inTable = true;
+          html.push(`<table><thead><tr>${cells.map(c => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>`);
+        } else {
+          html.push(`<tr>${cells.map(c => `<td>${inline(c)}</td>`).join('')}</tr>`);
+        }
+        continue;
+      }
+      if (inTable) { html.push('</tbody></table>'); inTable = false; }
+
+      if (/^&gt;\s?/.test(trimmed)) {
+        closeAll();
+        html.push(`<blockquote>${inline(trimmed.replace(/^&gt;\s?/, ''))}</blockquote>`);
+      } else if (/^###\s+/.test(trimmed)) {
+        closeAll();
+        html.push(`<h3>${inline(trimmed.replace(/^###\s+/, ''))}</h3>`);
+      } else if (/^##\s+/.test(trimmed)) {
+        closeAll();
+        html.push(`<h2>${inline(trimmed.replace(/^##\s+/, ''))}</h2>`);
+      } else if (/^#\s+/.test(trimmed)) {
+        closeAll();
+        html.push(`<h1>${inline(trimmed.replace(/^#\s+/, ''))}</h1>`);
+      } else if (/^\s*\d+\.\s+/.test(l)) {
+        if (listTag !== 'ol') { closeAll(); listTag = 'ol'; html.push('<ol>'); }
+        html.push(`<li>${inline(l.replace(/^\s*\d+\.\s+/, ''))}</li>`);
+      } else if (/^\s*[-*]\s+/.test(l)) {
+        if (listTag !== 'ul') { closeAll(); listTag = 'ul'; html.push('<ul>'); }
+        html.push(`<li>${inline(l.replace(/^\s*[-*]\s+/, ''))}</li>`);
+      } else if (/^---+$/.test(trimmed)) {
+        closeAll();
+        html.push('<hr/>');
+      } else if (!trimmed) {
+        closeAll();
+      } else {
+        closeAll();
+        html.push(`<p>${inline(trimmed)}</p>`);
+      }
+    }
+    closeAll();
+    return html.join('\n');
+  }
+
+  function connectWs(code, token) {
+    if (state.ws) {
+      try { state.ws.close(); } catch (_) {}
+    }
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws?code=${encodeURIComponent(code)}&token=${encodeURIComponent(token)}`);
+    state.ws = ws;
+
+    ws.onmessage = ev => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'room_state') {
+        onRoomState(msg.data);
+      } else if (msg.type === 'game_preparing') {
+        if (state.replayMode) return;
+        stopPlayerLoop();
+        showView('viewMatch');
+        $('matchStageBadge').textContent = `第 ${msg.roundNo}/${state.room?.maxRounds || 4} 轮 · 第 ${msg.gameNo}/${msg.totalGames} 局`;
+        $('matchClock').textContent = '0.0s';
+        const banner = $('gameOverlayBanner');
+        banner.textContent = `正在隔离沙盒推演第 ${msg.gameNo}/${msg.totalGames} 局物理帧，准备开战...`;
+        banner.classList.remove('hidden');
+      } else if (msg.type === 'game_progress') {
+        if (state.replayMode) return;
+        const banner = $('gameOverlayBanner');
+        banner.textContent = `正在隔离沙盒推演第 ${msg.gameNo}/${msg.totalGames} 局 · 已模拟 ${msg.simSec}s / ${msg.maxGameSec}s...`;
+        banner.classList.remove('hidden');
+      } else if (msg.type === 'game_init') {
+        state.replayMode = false;
+        state.liveHeader = msg.data;
+        state.liveFrame = null;
+        state.killFeed = [];
+        state.feedEvents = [];
+        player.paused = false;
+        $('gameOverlayBanner').classList.add('hidden');
+        $('highlightToastBar')?.classList.add('hidden');
+        showView('viewMatch');
+        renderMatchHeader();
+        initTelemetryDom(state.liveHeader);
+        renderKillFeed();
+        window.ArenaRenderer?.resetEffects(state.liveHeader);
+        window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, null);
+        if (msg.sync) {
+          startSyncedGamePlayer(msg.data, msg.sync);
+        }
+      } else if (msg.type === 'playback_sync') {
+        if (!state.replayMode && player.gameKey && msg.roundNo === state.liveHeader?.roundNo && msg.gameNo === state.liveHeader?.gameNo) {
+          applyPlaybackSync(msg);
+        }
+      } else if (msg.type === 'game_frame') {
+        if (state.replayMode) return;
+        // Fallback immediate draw before compressed pack finishes downloading
+        if (!player.pack || !player.pack.frames?.length) {
+          state.liveFrame = msg.frame;
+          window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, state.liveFrame);
+          renderMatchTelemetry();
+        }
+      } else if (msg.type === 'game_end') {
+        if (state.replayMode) return;
+        const d = msg.data;
+        state.localSummaryCache.set(`${d.roundNo}:${d.gameNo}`, d);
+        if (state.room && Array.isArray(d.liveStandings)) {
+          state.room.standings = d.liveStandings;
+        }
+        state.killFeed = d.killFeed || [];
+        if (Array.isArray(d.events) && d.events.length) {
+          state.feedEvents = d.events.map(ev => formatFeedEvent(ev, state.liveHeader));
+        } else if (!state.feedEvents.length && state.killFeed.length) {
+          state.feedEvents = state.killFeed.map(k => formatFeedEvent({ type: 'kill', ...k }, state.liveHeader));
+        }
+        renderKillFeed();
+        if (player.pack && player.pack.frames.length) {
+          flushRemainingSfx();
+          const last = getUnpackedFrame(player.pack.frames.length - 1);
+          stopPlayerLoop();
+          if (last) {
+            state.liveFrame = decorateFrameWithWalls(last);
+            window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, state.liveFrame);
+            renderMatchTelemetry();
+          }
+        }
+        const winRow = (d.standings || []).find(s => s.won);
+        const winPlayer = state.liveHeader?.players?.find(p => p.seatId === winRow?.seatId);
+        const banner = $('gameOverlayBanner');
+        banner.textContent = d.timedOut
+          ? `第 ${d.gameNo} 局到达 ${state.liveHeader?.maxGameSec || 120}s 上限（判平局·存活顺位分减半）`
+          : winPlayer
+            ? `第 ${d.gameNo} 局胜者：${winPlayer.tankName}（+${winRow.score} 分）`
+            : `第 ${d.gameNo} 局同归于尽平局`;
+        banner.classList.remove('hidden');
+      } else if (msg.type === 'round_complete') {
+        toast(`第 ${msg.completedRound} 轮（${state.room?.gamesPerRound || 10} 局）结束！已解锁专属战报诊断包，进入第 ${msg.nextRound} 轮迭代期。`);
+      } else if (msg.type === 'all_ready') {
+        toast(`第 ${msg.roundNo} 轮全员已就绪，房主可随时开战！`);
+      } else if (msg.type === 'match_complete') {
+        toast(`全 4 轮（${(state.room?.gamesPerRound || 10) * 4} 局）完赛！已生成最终战绩榜并解锁源码进化审计。`);
+      } else if (msg.type === 'error') {
+        toast(msg.message, true);
+      }
+    };
+
+    ws.onclose = ev => {
+      if (ev && (ev.code === 4001 || ev.code === 4004)) {
+        if (state.code || state.token) {
+          clearSavedSession(state.code);
+          resetToEntryView('已离开房间，占位已清理，请重新输入房间号进入');
+        }
+        return;
+      }
+      if (state.code && state.token) {
+        setTimeout(() => {
+          if (state.code && state.token) connectWs(state.code, state.token);
+        }, 2000);
+      }
+    };
+  }
+
+  function onRoomState(room) {
+    state.room = room;
+    state.role = room.mySeatId ? 'player' : 'spectator';
+    if (room.phase === 'ROUND_RUNNING' && room.liveHeader && !state.liveHeader) {
+      state.liveHeader = room.liveHeader;
+    }
+    $('roomHeaderInfo').classList.remove('hidden');
+    $('btnLeaveRoom').classList.remove('hidden');
+    $('hdrRoomCode').textContent = room.code;
+
+    const phaseText = {
+      LOBBY: `第 1 轮备战 (v0)`,
+      ROUND_RUNNING: `第 ${room.currentRound}/${room.maxRounds} 轮激战中`,
+      ITERATING: `第 ${room.currentRound} 轮迭代期 (v${room.currentRound - 1})`,
+      FINISHED: `已完赛 (4/4 轮)`,
+    }[room.phase] || room.phase;
+    $('hdrPhaseBadge').textContent = phaseText;
+
+    if (room.phase === 'LOBBY' || room.phase === 'ITERATING') {
+      if (!state.replayMode) showView('viewLobby');
+      renderLobby(room);
+    } else if (room.phase === 'ROUND_RUNNING') {
+      if (!state.replayMode) showView('viewMatch');
+      renderMatchHeader();
+    } else if (room.phase === 'FINISHED') {
+      if (!state.replayMode) showView('viewResults');
+      renderResults(room);
+    }
+  }
+
+  function renderLobby(room) {
+    const targetVer = room.currentRound - 1;
+    $('lobbyTitle').textContent = room.phase === 'LOBBY'
+      ? `第 1 轮备战室 · 上传初版代码 (v0)`
+      : `第 ${room.currentRound} 轮迭代期 · 上传进化版本 (v${targetVer})`;
+    $('lobbySubtitle').textContent = room.phase === 'LOBBY'
+      ? `每轮打 ${room.gamesPerRound} 局（单局最长 ${room.config.maxGameSec}s）。严禁使用场外数据各自优化。`
+      : `请仅基于系统分发的第 1–${room.currentRound - 1} 轮战报优化算法；倒计时结束未传新版将自动沿用上版。`;
+
+    // Timer
+    if (room.phase === 'ITERATING' && room.iterationDeadline) {
+      $('iterTimerBox').classList.remove('hidden');
+      clearInterval(state.timerInterval);
+      const updateTick = () => {
+        const rem = Math.max(0, Math.floor((room.iterationDeadline - Date.now()) / 1000));
+        const mm = String(Math.floor(rem / 60)).padStart(2, '0');
+        const ss = String(rem % 60).padStart(2, '0');
+        $('iterCountdown').textContent = `${mm}:${ss}`;
+      };
+      updateTick();
+      state.timerInterval = setInterval(updateTick, 1000);
+    } else {
+      $('iterTimerBox').classList.add('hidden');
+      clearInterval(state.timerInterval);
+    }
+
+    // Host controls
+    if (room.isHost) {
+      $('hostCapacityControls').classList.remove('hidden');
+      $('btnStartRound').classList.remove('hidden');
+      $('capDisplay').textContent = `${room.seatCapacity} 席`;
+      $('btnCapMinus').disabled = room.seatCapacity <= Math.max(2, room.occupiedCount);
+      $('btnStartRound').textContent = `开始第 ${room.currentRound} 轮战斗（${room.gamesPerRound} 局）`;
+      const occupiedSeats = room.seats.filter(s => s.occupied);
+      const allReadyLobby = occupiedSeats.length >= 2 && occupiedSeats.every(s => s.ready);
+      $('btnStartRound').disabled = occupiedSeats.length < 2 || (room.phase === 'LOBBY' && !allReadyLobby);
+    } else {
+      $('hostCapacityControls').classList.add('hidden');
+      $('btnStartRound').classList.add('hidden');
+    }
+
+    $('lobbyCounts').textContent = `已入座 ${room.occupiedCount}/${room.seatCapacity} 人 · 观战 ${room.spectatorCount} 人`;
+
+    // Seats grid
+    const grid = $('seatsGrid');
+    grid.innerHTML = '';
+    for (const s of room.seats) {
+      const card = document.createElement('div');
+      const isMe = s.seatId === room.mySeatId;
+      card.className = `seat-card ${s.occupied ? '' : 'empty'} ${isMe ? 'me' : ''} ${s.ready ? 'ready' : ''}`;
+      if (!s.occupied) {
+        card.innerHTML = `<div class="seat-top"><span class="seat-num">席位 #${s.seatId}</span><span class="badge">空位</span></div><div class="muted small">等待共创者通过房间号加入...</div>`;
+      } else {
+        const pfBadge = s.preflight
+          ? (s.preflight.ok
+            ? `<span class="badge ok">体检通过 ${s.preflight.avgMs}ms</span>`
+            : `<span class="badge err">体检未过</span>`)
+          : `<span class="badge">未上传</span>`;
+        const shareBadge = s.shareSourceAfterMatch
+          ? `<span class="badge ok">赛后公开源码</span>`
+          : `<span class="badge lock">赛后源码保密</span>`;
+        const readyBadge = s.ready ? `<span class="badge ok">已准备</span>` : `<span class="badge">未准备</span>`;
+        card.innerHTML = `
+          <div class="seat-top">
+            <span class="seat-num">#${s.seatId} ${s.nickname}${s.isHost ? ' (房主)' : ''}${isMe ? ' (我)' : ''}</span>
+            ${readyBadge}
+          </div>
+          <div style="font-weight:800;font-size:15px">${escapeHtml(s.tankName)}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <span class="badge model">${escapeHtml(s.baseModel)}</span>
+            <span class="badge">v${s.currentVersion} ${escapeHtml(s.diffLabel || '')}</span>
+            ${pfBadge}
+            ${shareBadge}
+          </div>
+          <div class="muted small">${escapeHtml(s.iterationNote || (s.currentVersion === 0 ? '暂无说明' : '待补充本轮迭代说明'))}</div>
+        `;
+      }
+      grid.appendChild(card);
+    }
+
+    // Personal bench
+    const mySeat = room.seats.find(s => s.seatId === room.mySeatId);
+    if (!mySeat) {
+      $('spectatorNotice').classList.remove('hidden');
+      $('benchForm').classList.add('hidden');
+    } else {
+      $('spectatorNotice').classList.add('hidden');
+      $('benchForm').classList.remove('hidden');
+      if (!$('inpTankName').dataset.dirty) $('inpTankName').value = mySeat.tankName;
+      if (room.phase === 'ITERATING') {
+        $('diagnosticPanel').classList.remove('hidden');
+        $('diagRoundTag').textContent = `基于第 1–${room.currentRound - 1} 轮`;
+      } else {
+        $('diagnosticPanel').classList.add('hidden');
+      }
+
+      const btnReady = $('btnToggleReady');
+      btnReady.disabled = !mySeat.hasCurrentRoundCode || !mySeat.preflight?.ok;
+      btnReady.textContent = mySeat.ready
+        ? `已准备 v${targetVer}（点击取消）`
+        : `确认准备出战第 ${room.currentRound} 轮`;
+    }
+
+    // Completed rounds: per-round zero-traffic export + cached-only local replay picker
+    if (room.completedRounds?.length) {
+      $('prevRoundReplayBox').classList.remove('hidden');
+      const lastR = room.completedRounds[room.completedRounds.length - 1].roundNo;
+      const cacheInfo = getRoundCacheInfo(room, lastR);
+      $('lobbyExportTitle').textContent = `第 ${lastR} 轮比赛数据导出与本地回放（100% 零流量）`;
+      $('lobbyRoundCacheStatus').textContent = `本轮已缓存 ${cacheInfo.cachedGames.length}/${cacheInfo.totalGames} 局录像`;
+      $('btnExportLobbyRoundJson').textContent = `📦 一键导出第 ${lastR} 轮完整数据 (.json)`;
+      $('btnExportLobbyRoundMd').textContent = `📄 导出第 ${lastR} 轮可读战报 (.md)`;
+      renderReplayPickerInto($('replayPicker'), room);
+    } else {
+      $('prevRoundReplayBox').classList.add('hidden');
+    }
+  }
+
+  function renderMatchHeader() {
+    const h = state.liveHeader || state.room?.liveHeader;
+    if (!h) return;
+    $('matchStageBadge').textContent = state.replayMode
+      ? `本地录像回放 R${h.roundNo} · G${h.gameNo}`
+      : `第 ${h.roundNo}/${state.room?.maxRounds || 4} 轮 · 第 ${h.gameNo}/${h.totalGames} 局`;
+    $('matchSeed').textContent = `Seed #${h.seed} · ${h.cols}×${h.rows}`;
+
+    const isHost = !!state.room?.isHost;
+    document.querySelectorAll('.speed-btn').forEach(b => {
+      b.disabled = !isHost && !state.replayMode;
+      b.classList.toggle('active', Number(b.dataset.speed) === (state.replayMode ? player.speed : (state.room?.playbackSpeed || 1)));
+    });
+    $('btnSkipGame').classList.toggle('hidden', state.replayMode || !isHost);
+    $('replayScrubBar')?.classList.toggle('hidden', !state.replayMode);
+    const exitBtn = $('btnExitReplay');
+    exitBtn.classList.toggle('hidden', !state.replayMode);
+    exitBtn.textContent = state.room?.phase === 'FINISHED' ? '返回结算总榜' : '返回迭代大厅';
+  }
+
+  function seatRgbCss(header, seatId) {
+    if (window.ArenaRenderer?.seatColorCss) {
+      return window.ArenaRenderer.seatColorCss(header, seatId, 1.0);
+    }
+    const col = header.rosterColors?.[seatId] || [60, 70, 90];
+    return `rgb(${Math.round(col[0] * 2.55)},${Math.round(col[1] * 2.55)},${Math.round(col[2] * 2.55)})`;
+  }
+
+  function formatFeedEvent(ev, header) {
+    const pMap = Object.fromEntries((header?.players || []).map(p => [p.seatId, p.tankName]));
+    const wMeta = window.ArenaRenderer?.WEAPON_META || {};
+    const nameOf = sid => pMap[sid] || `#${sid}`;
+    const tStr = Number(ev.t || 0).toFixed(1);
+
+    if (ev.type === 'pickup') {
+      const wInfo = wMeta[ev.weapon] || { label: ev.weapon, color: '#38bdf8' };
+      const text = `🎁 ${nameOf(ev.seatId)} 拾取【${wInfo.label}】`;
+      return { t: ev.t, tStr, kind: 'pickup', css: 'feed-pickup', color: wInfo.color, text, highlight: `${nameOf(ev.seatId)} 夺得【${wInfo.label}】` };
+    }
+    if (ev.type === 'graze') {
+      const text = `⚡ ${nameOf(ev.seatId)} 极限擦弹 ${ev.minPx}px`;
+      return { t: ev.t, tStr, kind: 'graze', css: 'feed-graze', color: '#fbbf24', text, highlight: text };
+    }
+    if (ev.type === 'clutch') {
+      const s1 = nameOf(ev.survivors?.[0]), s2 = nameOf(ev.survivors?.[1]);
+      const text = `🔥 决胜残局 1v1：${s1} vs ${s2}`;
+      return { t: ev.t, tStr, kind: 'clutch', css: 'feed-clutch', color: '#f97316', text, highlight: text };
+    }
+    if (ev.type === 'wallbreak') {
+      const text = `🧱 ${nameOf(ev.seatId)} 破墙开通新通道`;
+      return { t: ev.t, tStr, kind: 'wallbreak', css: 'feed-wallbreak', color: '#38bdf8', text, highlight: '' };
+    }
+
+    // Default: kill / suicide
+    const vName = nameOf(ev.victim);
+    const kName = ev.killer ? nameOf(ev.killer) : '';
+    const text = ev.self
+      ? `💀 ${vName} ${ev.how || '意外自毁'}`
+      : `🎯 ${kName} 击败 ${vName}（${ev.how}）`;
+    return {
+      t: ev.t,
+      tStr,
+      kind: ev.self ? 'suicide' : 'kill',
+      css: ev.self ? 'feed-suicide' : 'feed-kill',
+      color: ev.self ? '#f43f5e' : '#ec4899',
+      text,
+      highlight: text,
+    };
+  }
+
+  function computeLiveStandings(header, frame, killFeedSoFar) {
+    const players = header?.players || [];
+    const n = players.length;
+    if (!n) return [];
+    const roundWeight = Number(header.roundWeight) || 1.0;
+    const tanksBySeat = new Map((frame?.tanks || []).map(x => [x.seatId, x]));
+    const aliveCount = (frame?.tanks || []).filter(x => x.alive).length;
+    const maxSec = Number(header.maxGameSec) || 120;
+    const timedOut = Boolean((frame?.t || 0) >= maxSec - 0.05 && aliveCount > 1);
+    const endedDur = aliveCount <= 1 && header.durationSec && (frame?.t || 0) >= header.durationSec
+      ? header.durationSec
+      : (frame?.t || 0);
+    const dur = Math.max(0.1, endedDur);
+
+    const deathMap = new Map();
+    const suicideMap = new Map();
+    const killMap = new Map();
+    for (const ev of killFeedSoFar || []) {
+      if (!deathMap.has(ev.victim)) deathMap.set(ev.victim, ev);
+      if (ev.self) suicideMap.set(ev.victim, (suicideMap.get(ev.victim) || 0) + 1);
+      else if (ev.killer) killMap.set(ev.killer, (killMap.get(ev.killer) || 0) + 1);
+    }
+
+    const baseScoreMap = Object.fromEntries((state.room?.standings || []).map(s => [s.seatId, s.totalScore]));
+    const rawList = players.map(p => {
+      const t = tanksBySeat.get(p.seatId);
+      const alive = t ? !!t.alive : false;
+      const deathEv = deathMap.get(p.seatId) || null;
+      const kills = Math.max(t ? (t.kills || 0) : 0, killMap.get(p.seatId) || 0);
+      const suicides = suicideMap.get(p.seatId) || 0;
+      const survivalSec = alive ? dur : (deathEv ? Math.min(dur, deathEv.t) : dur);
+      return {
+        seatId: p.seatId,
+        alive,
+        kills,
+        suicides,
+        survivalSec,
+        deathEv,
+        tank: t,
+      };
+    });
+
+    const ordered = [...rawList].sort((a, b) => {
+      if (a.alive !== b.alive) return a.alive ? -1 : 1;
+      if (Math.abs(b.survivalSec - a.survivalSec) > 0.02) return b.survivalSec - a.survivalSec;
+      return b.kills - a.kills;
+    });
+
+    const rankMap = new Map();
+    let idx = 0;
+    while (idx < ordered.length) {
+      let end = idx + 1;
+      while (
+        end < ordered.length &&
+        ordered[end].alive === ordered[idx].alive &&
+        (ordered[idx].alive || Math.abs(ordered[end].survivalSec - ordered[idx].survivalSec) <= 0.02)
+      ) {
+        end++;
+      }
+      const avgRank = (idx + 1 + end) / 2;
+      for (let k = idx; k < end; k++) rankMap.set(ordered[k].seatId, avgRank);
+      idx = end;
+    }
+
+    const out = rawList.map(r => {
+      const rank = rankMap.get(r.seatId) || n;
+      const killPts = r.kills * 3.0;
+      const rawRankPts = n > 1 ? 4.0 * Math.pow((n - rank) / (n - 1), 1.5) : 4.0;
+      const rankPts = timedOut && r.alive ? rawRankPts * 0.5 : rawRankPts;
+      const survPts = 2.0 * Math.max(0, Math.min(1, r.survivalSec / dur));
+      const deathPen = r.alive ? 0.0 : -1.0;
+      const suicidePen = r.suicides * -1.5;
+      const gameScore = Number(((killPts + rankPts + survPts + deathPen + suicidePen) * roundWeight).toFixed(2));
+      const hasPrior = header.priorScores && Object.prototype.hasOwnProperty.call(header.priorScores, r.seatId);
+      const priorScore = hasPrior ? Number(header.priorScores[r.seatId]) : Number(baseScoreMap[r.seatId] || 0);
+      const totalScore = Number((priorScore + gameScore).toFixed(2));
+      return {
+        ...r,
+        liveRank: rank,
+        gameScore,
+        totalScore,
+      };
+    });
+
+    out.sort((a, b) => {
+      if (state.sortMode === 'game') {
+        if (Math.abs(b.gameScore - a.gameScore) > 0.001) return b.gameScore - a.gameScore;
+      } else {
+        if (Math.abs(b.totalScore - a.totalScore) > 0.001) return b.totalScore - a.totalScore;
+        if (Math.abs(b.gameScore - a.gameScore) > 0.001) return b.gameScore - a.gameScore;
+      }
+      if (a.alive !== b.alive) return a.alive ? -1 : 1;
+      if (b.kills !== a.kills) return b.kills - a.kills;
+      return a.seatId - b.seatId;
+    });
+    return out;
+  }
+
+  function initTelemetryDom(header) {
+    if (!header) return;
+    const hKey = `${header.roundNo}:${header.gameNo}:${header.seed}:${(header.players || []).length}`;
+    if (player.telHeaderKey === hKey && player.telNodes.size) return;
+    player.telHeaderKey = hKey;
+    player.lastSortSig = '';
+    player.telNodes.clear();
+
+    const list = $('telemetryList');
+    list.innerHTML = '';
+    for (const p of header.players || []) {
+      const rgb = seatRgbCss(header, p.seatId);
+      const div = document.createElement('div');
+      div.className = 'tel-item';
+
+      const row = document.createElement('div');
+      row.className = 'tel-row';
+      const nameWrap = document.createElement('span');
+      nameWrap.className = 'tel-name';
+      const rankBadge = document.createElement('span');
+      rankBadge.className = 'rank-badge';
+      rankBadge.textContent = '#-';
+      const swatch = document.createElement('i');
+      swatch.className = 'swatch';
+      swatch.style.background = rgb;
+      const nameTxt = document.createElement('span');
+      nameTxt.className = 'tel-name-txt';
+      nameTxt.textContent = p.tankName;
+      const wpnPill = document.createElement('span');
+      wpnPill.className = 'wpn-pill';
+      wpnPill.textContent = '标准炮';
+      nameWrap.append(rankBadge, swatch, nameTxt, wpnPill);
+
+      const scoreSpan = document.createElement('span');
+      scoreSpan.className = 'tel-score-line';
+      scoreSpan.textContent = '总0 · 局0';
+      row.append(nameWrap, scoreSpan);
+
+      const actRow = document.createElement('div');
+      actRow.className = 'tel-action-row';
+      const leftInfo = document.createElement('span');
+      leftInfo.textContent = '0 杀 · 危0%';
+      const rightCtrl = document.createElement('span');
+      const keyPills = document.createElement('span');
+      keyPills.className = 'key-pills';
+      const keyLabels = [
+        ['▲', 'kp'],
+        ['▼', 'kp'],
+        ['◄', 'kp'],
+        ['►', 'kp'],
+        ['🔥', 'kp fire'],
+      ];
+      const keyNodes = keyLabels.map(([lbl, cls]) => {
+        const sp = document.createElement('span');
+        sp.className = cls;
+        sp.textContent = lbl;
+        keyPills.appendChild(sp);
+        return sp;
+      });
+      const actText = document.createElement('span');
+      actText.style.marginLeft = '5px';
+      actText.textContent = '原地停顿';
+      rightCtrl.append(keyPills, actText);
+      actRow.append(leftInfo, rightCtrl);
+
+      const track = document.createElement('div');
+      track.className = 'danger-track';
+      const fill = document.createElement('div');
+      fill.className = 'danger-fill';
+      fill.style.width = '0%';
+      fill.style.background = '#34d399';
+      track.appendChild(fill);
+
+      div.append(row, actRow, track);
+      list.appendChild(div);
+      player.telNodes.set(p.seatId, {
+        div,
+        rankBadge,
+        wpnPill,
+        scoreSpan,
+        leftInfo,
+        rightCtrl,
+        keyPills,
+        keyNodes,
+        actText,
+        fill,
+        lastRankTxt: '',
+        lastRankCls: '',
+        lastWpn: '',
+        lastScoreTxt: '',
+        lastLeftHtml: '',
+        lastDead: false,
+        lastKeys: -1,
+        lastW: -1,
+        lastColor: '',
+      });
+    }
+  }
+
+  function renderMatchTelemetry() {
+    const f = state.liveFrame;
+    const h = state.liveHeader;
+    if (!f || !h) return;
+    const clockStr = `${f.t.toFixed(1)}s / ${h.maxGameSec}s`;
+    const clockEl = $('matchClock');
+    if (clockEl.textContent !== clockStr) clockEl.textContent = clockStr;
+
+    initTelemetryDom(h);
+    const ranked = computeLiveStandings(h, f, state.killFeed);
+    const list = $('telemetryList');
+    const sortSig = ranked.map(r => r.seatId).join(',');
+    if (sortSig && sortSig !== player.lastSortSig) {
+      player.lastSortSig = sortSig;
+      for (const r of ranked) {
+        const node = player.telNodes.get(r.seatId);
+        if (node) list.appendChild(node.div);
+      }
+    }
+
+    const wMeta = window.ArenaRenderer?.WEAPON_META || {};
+    const decode = window.ArenaRenderer?.decodeManeuver || (() => '');
+
+    ranked.forEach((entry, idx) => {
+      const node = player.telNodes.get(entry.seatId);
+      if (!node) return;
+      const dispRank = idx + 1;
+      const rTxt = `#${dispRank}`;
+      const rCls = dispRank <= 3 ? `rank-badge r${dispRank}` : 'rank-badge';
+      if (node.lastRankTxt !== rTxt) { node.lastRankTxt = rTxt; node.rankBadge.textContent = rTxt; }
+      if (node.lastRankCls !== rCls) { node.lastRankCls = rCls; node.rankBadge.className = rCls; }
+
+      const t = entry.tank;
+      const alive = entry.alive;
+      const wpnKey = alive && t ? (t.weapon || 'Default') : 'DEAD';
+      if (node.lastWpn !== wpnKey) {
+        node.lastWpn = wpnKey;
+        if (wpnKey === 'DEAD') {
+          node.wpnPill.textContent = '已阵亡';
+          node.wpnPill.style.borderColor = 'rgba(244,63,94,0.5)';
+          node.wpnPill.style.color = '#fda4af';
+        } else {
+          const wm = wMeta[wpnKey] || { label: wpnKey, color: '#94a3b8' };
+          node.wpnPill.textContent = wm.label || wpnKey;
+          node.wpnPill.style.borderColor = wm.color || '#334155';
+          node.wpnPill.style.color = wm.color || '#cbd5e1';
+        }
+      }
+
+      const gSign = entry.gameScore >= 0 ? '+' : '';
+      const scoreTxt = `总 ${entry.totalScore} · 局 ${gSign}${entry.gameScore}`;
+      if (node.lastScoreTxt !== scoreTxt) {
+        node.lastScoreTxt = scoreTxt;
+        node.scoreSpan.textContent = scoreTxt;
+      }
+
+      if (node.lastDead !== !alive) {
+        node.lastDead = !alive;
+        node.div.classList.toggle('dead', !alive);
+        node.keyPills.classList.toggle('hidden', !alive);
+      }
+
+      if (alive) {
+        const danger = t ? Math.round(t.danger) : 0;
+        const minPxTxt = t && t.minPx != null && t.minPx < 90 ? ` · 距${t.minPx}px` : '';
+        const lTxt = `${entry.kills} 杀 · 危${danger}%${minPxTxt}`;
+        if (node.lastLeftHtml !== lTxt) {
+          node.lastLeftHtml = lTxt;
+          node.leftInfo.textContent = lTxt;
+        }
+        const k = t ? (t.keys | 0) : 0;
+        if (node.lastKeys !== k) {
+          node.lastKeys = k;
+          const bits = [1, 2, 4, 8, 16];
+          for (let bi = 0; bi < 5; bi++) {
+            node.keyNodes[bi].classList.toggle('on', (k & bits[bi]) !== 0);
+          }
+          node.actText.textContent = decode(k);
+        }
+        const dColor = danger >= 75 ? '#f43f5e' : danger >= 40 ? '#fbbf24' : '#34d399';
+        if (node.lastW !== danger) { node.lastW = danger; node.fill.style.width = `${danger}%`; }
+        if (node.lastColor !== dColor) { node.lastColor = dColor; node.fill.style.background = dColor; }
+      } else {
+        const dEv = entry.deathEv;
+        const dTimeTxt = dEv ? `💀 阵亡 @ ${dEv.t.toFixed(1)}s` : '💀 已阵亡';
+        if (node.lastLeftHtml !== dTimeTxt) {
+          node.lastLeftHtml = dTimeTxt;
+          node.leftInfo.innerHTML = `<span class="kia-time">${escapeHtml(dTimeTxt)}</span>`;
+        }
+        const causeStr = dEv
+          ? (dEv.self ? (dEv.how || '意外自毁') : `${dEv.how || '被击败'} · ${entry.kills}杀`)
+          : `${entry.kills} 杀`;
+        if (node.actText.textContent !== causeStr) {
+          node.actText.textContent = causeStr;
+        }
+        if (node.lastW !== 0) { node.lastW = 0; node.fill.style.width = '0%'; }
+      }
+    });
+  }
+
+  function renderKillFeed() {
+    const box = $('killFeedList');
+    const items = state.feedEvents.length
+      ? state.feedEvents
+      : state.killFeed.map(ev => formatFeedEvent({ type: 'kill', ...ev }, state.liveHeader));
+    box.innerHTML = items.slice().reverse().map(it =>
+      `<div class="kill-row ${it.css}" style="border-left-color:${it.color}">[${it.tStr}s] ${escapeHtml(it.text)}</div>`
+    ).join('') || '<div class="muted small">本局暂无战况播报</div>';
+  }
+
+  function getUnpackedFrame(idx) {
+    if (!player.pack || !player.pack.frames) return null;
+    if (idx < 0 || idx >= player.pack.frames.length) return null;
+    if (player.unpacked[idx]) return player.unpacked[idx];
+    const raw = player.pack.frames[idx];
+    if (!Array.isArray(raw)) {
+      player.unpacked[idx] = raw;
+      return raw;
+    }
+    const weapons = player.pack.weapons || [];
+    const seats = player.pack.seats || [];
+    const tanks = (raw[1] || []).map((t, i) => ({
+      seatId: seats[i],
+      x: t[0],
+      y: t[1],
+      a: t[2],
+      alive: t[3],
+      weapon: weapons[t[4]] || 'Default',
+      danger: t[5] || 0,
+      kills: t[6] || 0,
+      frame: t[7] || 0,
+      keys: t[8] || 0,
+      speed: t[9] || 0,
+      minPx: t[10] ?? 99,
+    }));
+    const powerups = (raw[5] || []).map(p => [p[0], p[1], weapons[p[2]] || 'Default', p[3] || 0]);
+    const obj = {
+      t: raw[0],
+      tanks,
+      bullets: raw[2] || [],
+      missiles: raw[3] || [],
+      mines: raw[4] || [],
+      powerups,
+      frags: raw[6] || [],
+      rays: raw[7] || [],
+      debris: raw[8] || [],
+      wbLines: raw[9] || [],
+    };
+    player.unpacked[idx] = obj;
+    return obj;
+  }
+
+  function lerpAngleDeg(a, b, t) {
+    const d = (((b - a) % 360) + 540) % 360 - 180;
+    return a + d * t;
+  }
+
+  function decorateFrameWithWalls(frameObj, f0 = null, f1 = null) {
+    if (!frameObj) return frameObj;
+    const out = { ...frameObj };
+    if (player.activeWalls) {
+      out.activeWalls = player.activeWalls;
+      out.wallVer = player.wallVer;
+    }
+    if (window.ArenaRenderer?.getXRay() && f0 && f1 && f0 !== f1) {
+      const b0 = f0.bullets || [];
+      const b1 = f1.bullets || [];
+      if (b0.length && b0.length === b1.length) {
+        const dt = Math.max(1 / 120, (f1.t - f0.t) || (1 / (player.fps || 30)));
+        out.bulletVels = b0.map((a, i) => {
+          const b = b1[i];
+          if (!b || a[3] !== b[3] || a[4] !== b[4]) return null;
+          return [(b[0] - a[0]) / dt, (b[1] - a[1]) / dt];
+        });
+      }
+    }
+    return out;
+  }
+
+  function interpolateFrame(f0, f1, alpha) {
+    if (!f1 || alpha <= 0.001) return f0;
+    if (!f0 || alpha >= 0.999) return f1;
+    const tanks = f0.tanks.map((t0, i) => {
+      const t1 = f1.tanks[i];
+      if (!t1 || !t0.alive || !t1.alive) return alpha < 0.5 ? t0 : (t1 || t0);
+      return {
+        seatId: t0.seatId,
+        x: t0.x + (t1.x - t0.x) * alpha,
+        y: t0.y + (t1.y - t0.y) * alpha,
+        a: lerpAngleDeg(t0.a, t1.a, alpha),
+        alive: t1.alive,
+        weapon: t1.weapon,
+        danger: Math.round(t0.danger + (t1.danger - t0.danger) * alpha),
+        kills: t1.kills,
+        frame: t1.frame,
+        keys: t1.keys,
+        speed: t1.speed,
+        minPx: Number((t0.minPx + (t1.minPx - t0.minPx) * alpha).toFixed(1)),
+      };
+    });
+
+    const b0 = f0.bullets || [], b1 = f1.bullets || [];
+    const bullets = b0.length === b1.length
+      ? b0.map((a, i) => {
+          const b = b1[i];
+          if (!b || a[3] !== b[3] || a[4] !== b[4] || Math.hypot(b[0] - a[0], b[1] - a[1]) > 24) return b || a;
+          return [a[0] + (b[0] - a[0]) * alpha, a[1] + (b[1] - a[1]) * alpha, b[2], b[3], b[4], b[5] || 0];
+        })
+      : (alpha < 0.5 ? b0 : b1);
+
+    const m0 = f0.missiles || [], m1 = f1.missiles || [];
+    const missiles = m0.length === m1.length
+      ? m0.map((a, i) => {
+          const b = m1[i];
+          if (!b || a[3] !== b[3] || Math.hypot(b[0] - a[0], b[1] - a[1]) > 24) return b || a;
+          return [a[0] + (b[0] - a[0]) * alpha, a[1] + (b[1] - a[1]) * alpha, lerpAngleDeg(a[2], b[2], alpha), b[3], b[4]];
+        })
+      : (alpha < 0.5 ? m0 : m1);
+
+    const src = alpha < 0.5 ? f0 : f1;
+    return {
+      t: f0.t + (f1.t - f0.t) * alpha,
+      tanks,
+      bullets,
+      missiles,
+      mines: src.mines,
+      powerups: src.powerups,
+      frags: src.frags,
+      rays: src.rays,
+      debris: src.debris,
+      wbLines: src.wbLines || [],
+    };
+  }
+
+  function processEventsAtTime(tSec, silent = false) {
+    while (player.wallSnapCursor < player.wallSnapshots.length && player.wallSnapshots[player.wallSnapCursor].t <= tSec) {
+      const snap = player.wallSnapshots[player.wallSnapCursor++];
+      player.activeWalls = snap.walls;
+      player.wallVer += 1;
+    }
+
+    while (player.sfxCursor < player.sfx.length && player.sfx[player.sfxCursor][0] <= tSec) {
+      const ev = player.sfx[player.sfxCursor++];
+      if (silent) continue;
+      const kind = ev[1];
+      window.ArenaAudio?.play(kind);
+      if (kind === 'boom' && state.liveHeader) {
+        const col = seatRgbCss(state.liveHeader, ev[4]);
+        window.ArenaRenderer?.spawnBurst(ev[2], ev[3], col, true);
+      } else if (kind === 'pickup' && state.liveHeader) {
+        window.ArenaRenderer?.spawnBurst(ev[2], ev[3], '#38bdf8', false);
+      }
+    }
+
+    let feedChanged = false;
+    while (player.eventCursor < player.eventsAll.length && player.eventsAll[player.eventCursor].t <= tSec) {
+      const ev = player.eventsAll[player.eventCursor++];
+      if (ev.type === 'kill') {
+        state.killFeed.push(ev);
+      }
+      const formatted = formatFeedEvent(ev, state.liveHeader);
+      state.feedEvents.push(formatted);
+      feedChanged = true;
+      if (!silent && formatted.highlight) {
+        showHighlightBanner(formatted.highlight, formatted.color);
+      }
+    }
+    if (feedChanged) renderKillFeed();
+  }
+
+  function flushRemainingSfx() {
+    while (player.sfxCursor < player.sfx.length) {
+      const ev = player.sfx[player.sfxCursor++];
+      if (ev[1] === 'boom' || ev[1] === 'point') {
+        window.ArenaAudio?.play(ev[1]);
+        if (ev[1] === 'boom' && state.liveHeader) {
+          const col = seatRgbCss(state.liveHeader, ev[4]);
+          window.ArenaRenderer?.spawnBurst(ev[2], ev[3], col, true);
+        }
+      }
+    }
+  }
+
+  function applyPlaybackSync(sync) {
+    if (sync.serverNow) {
+      player.serverOffsetMs = sync.serverNow - Date.now();
+    }
+    if (sync.anchorFrame != null) player.anchorFrame = sync.anchorFrame;
+    if (sync.anchorServerMs != null) player.anchorMs = sync.anchorServerMs;
+    if (sync.speed != null) player.speed = Math.max(1, Number(sync.speed) || 1);
+    if (sync.fps != null) player.fps = Math.max(1, Number(sync.fps) || 30);
+  }
+
+  function updateReplayScrubberUI(idx, frameT) {
+    if (!player.isReplay || !player.pack) return;
+    const total = Math.max(1, player.pack.frames.length - 1);
+    const scrub = $('replayScrubber');
+    if (scrub) {
+      scrub.max = String(total);
+      scrub.value = String(idx);
+    }
+    const dur = player.pack.header?.durationSec || (getUnpackedFrame(total)?.t ?? 0);
+    const info = $('replayTimeInfo');
+    if (info) info.textContent = `${Number(frameT || 0).toFixed(1)}s / ${Number(dur || 0).toFixed(1)}s`;
+  }
+
+  function startRafLoop() {
+    if (player.rafId != null) cancelAnimationFrame(player.rafId);
+    player.active = true;
+    player.paused = false;
+    player.lastRafMs = performance.now();
+    const btnPP = $('btnReplayPlayPause');
+    if (btnPP && player.isReplay) btnPP.textContent = '⏸ 暂停';
+
+    const step = nowPerf => {
+      if (!player.active || player.paused || !player.pack || !player.pack.frames.length) return;
+      const dtReal = Math.min(0.05, Math.max(0.001, (nowPerf - player.lastRafMs) / 1000));
+      player.lastRafMs = nowPerf;
+
+      let floatIdx;
+      if (player.isReplay) {
+        const elapsedSec = Math.max(0, (nowPerf - player.anchorMs) / 1000);
+        floatIdx = player.anchorFrame + elapsedSec * player.fps * player.speed;
+      } else {
+        const estServerNow = Date.now() + player.serverOffsetMs;
+        const elapsedSec = Math.max(0, (estServerNow - player.anchorMs) / 1000);
+        floatIdx = player.anchorFrame + elapsedSec * player.fps * player.speed;
+      }
+
+      const maxIdx = player.pack.frames.length - 1;
+      const clamped = Math.max(0, Math.min(maxIdx, floatIdx));
+      const i0 = Math.floor(clamped);
+      const i1 = Math.min(maxIdx, i0 + 1);
+      const frac = clamped - i0;
+
+      const f0 = getUnpackedFrame(i0);
+      const f1 = i1 === i0 ? f0 : getUnpackedFrame(i1);
+      const interp = interpolateFrame(f0, f1, frac);
+
+      if (interp) {
+        processEventsAtTime(interp.t, false);
+        const decorated = decorateFrameWithWalls(interp, f0, f1);
+        state.liveFrame = decorated;
+        window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, decorated, dtReal);
+        renderMatchTelemetry();
+        updateReplayScrubberUI(i0, interp.t);
+      }
+
+      if (player.isReplay && floatIdx >= maxIdx) {
+        player.active = false;
+        player.rafId = null;
+        if (btnPP) btnPP.textContent = '▶ 重播';
+        return;
+      }
+      player.rafId = requestAnimationFrame(step);
+    };
+
+    player.rafId = requestAnimationFrame(step);
+  }
+
+  function setupPackPlaybackState(pack) {
+    player.pack = pack;
+    player.unpacked = new Array(pack.frames.length);
+    player.sfx = pack.sfx || [];
+    player.sfxCursor = 0;
+    const evList = Array.isArray(pack.events) && pack.events.length
+      ? pack.events
+      : (pack.killFeed || []).map(k => ({ type: 'kill', ...k }));
+    player.eventsAll = evList;
+    player.eventCursor = 0;
+    player.wallSnapshots = pack.wallSnapshots || [];
+    player.wallSnapCursor = 0;
+    player.activeWalls = pack.header?.walls || null;
+    player.wallVer = 0;
+    player.fps = pack.fps || 30;
+  }
+
+  async function startSyncedGamePlayer(header, sync) {
+    stopPlayerLoop();
+    const gKey = `${header.roundNo}:${header.gameNo}:${header.seed}`;
+    player.isReplay = false;
+    player.gameKey = gKey;
+    player.pack = null;
+    player.unpacked = [];
+    player.sfx = [];
+    player.sfxCursor = 0;
+    player.eventsAll = [];
+    player.eventCursor = 0;
+    player.wallSnapshots = [];
+    player.wallSnapCursor = 0;
+    player.activeWalls = header.walls || null;
+    player.wallVer = 0;
+    applyPlaybackSync(sync);
+
+    try {
+      const pack = await api(sync.liveUrl);
+      // Cache unconditionally in local browser memory so export & replay consume 0 extra server traffic
+      state.localPackCache.set(`${header.roundNo}:${header.gameNo}`, pack);
+      if (player.gameKey !== gKey || state.replayMode) return;
+      setupPackPlaybackState(pack);
+      startRafLoop();
+    } catch (err) {
+      // Non-fatal: fallback WS frames still render if download drops
+    }
+  }
+
+  function triggerLocalDownload(filename, content, mime = 'application/json;charset=utf-8') {
+    const blob = new Blob([content], { type: mime });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+
+  function getRoundCacheInfo(room, roundNo) {
+    const roundObj = (room?.completedRounds || []).find(r => r.roundNo === roundNo) || null;
+    const games = roundObj?.games || [];
+    const cachedGames = [];
+    const missingGames = [];
+    for (const g of games) {
+      const pack = state.localPackCache.get(`${roundNo}:${g.gameNo}`);
+      if (pack) cachedGames.push({ gameNo: g.gameNo, pack });
+      else missingGames.push(g.gameNo);
+    }
+    return { roundObj, totalGames: games.length, cachedGames, missingGames };
+  }
+
+  function buildRoundMarkdown(room, roundNo, isFinal) {
+    const players = (room.seats || []).filter(s => s.occupied);
+    const pName = id => {
+      const s = players.find(x => x.seatId === id);
+      return s ? s.tankName : `#${id}`;
+    };
+    const { roundObj, totalGames, cachedGames, missingGames } = getRoundCacheInfo(room, roundNo);
+    const lines = [
+      isFinal
+        ? `# 房间 ${room.code} · 终局总战报与第 ${roundNo} 轮明细`
+        : `# 房间 ${room.code} · 第 ${roundNo} 轮完整比赛战报`,
+      '',
+      `- **导出时间**：${new Date().toISOString()}`,
+      `- **导出方式**：浏览器本地零流量汇总（绝无服务器补拉、不含任何玩家源码）`,
+      `- **本轮逐帧录像本地缓存状态**：已缓存 \`${cachedGames.length}/${totalGames}\` 局${missingGames.length ? `（缺缓存局号：${missingGames.join(', ')}）` : '（完整）'}`,
+      '',
+    ];
+
+    if (isFinal && room.honors?.length) {
+      lines.push('## 一、终局荣誉榜');
+      for (const h of room.honors) {
+        lines.push(`- **${h.title}**：${h.tankName}（${h.detail}）`);
+      }
+      lines.push('');
+    }
+
+    lines.push(isFinal ? '## 二、四轮最终综合排行榜' : `## 一、截至第 ${roundNo} 轮累计积分榜`);
+    lines.push('| 排名 | 共创者 | 坦克名 | 基座模型 | 版本 | 累计总分 | 击杀 / 死亡 / 自杀 | 吃鸡 | 均帧耗时 |');
+    lines.push('|---|---|---|---|---|---|---|---|---|');
+    for (const row of room.standings || []) {
+      lines.push(`| #${row.overallRank} | ${row.nickname} | ${row.tankName} | ${row.baseModel} | v${row.version} | ${row.totalScore} | ${row.kills}/${row.deaths}/${row.suicides} | ${row.wins} | ${row.avgMs} ms |`);
+    }
+    lines.push('');
+
+    if (roundObj) {
+      lines.push(isFinal ? `## 三、第 ${roundNo} 轮（最后一轮）分场战绩` : `## 二、第 ${roundNo} 轮分场战绩`);
+      lines.push(`- 本轮倍率：\`${roundObj.weight}×\` · 共 \`${totalGames}\` 局`);
+      lines.push('');
+      lines.push('| 局号 | 种子 Seed | 地图 | 时长 | 胜者 | 各席位本局得分 |');
+      lines.push('|---|---|---|---|---|---|');
+      for (const g of roundObj.games) {
+        const winTxt = g.timedOut ? '超时平局' : g.winnerId ? pName(g.winnerId) : '同归于尽平局';
+        const scoreTxt = (g.standings || [])
+          .slice()
+          .sort((a, b) => b.score - a.score)
+          .map(s => `${pName(s.seatId)}:${s.score}`)
+          .join('，');
+        lines.push(`| R${roundNo}-G${g.gameNo} | #${g.seed} | ${g.cols}×${g.rows} | ${g.durationSec}s | ${winTxt} | ${scoreTxt} |`);
+      }
+      lines.push('');
+
+      lines.push(isFinal ? `## 四、第 ${roundNo} 轮战况事件时间线（取自本地缓存）` : `## 三、第 ${roundNo} 轮战况事件时间线（取自本地缓存）`);
+      let anyEv = false;
+      for (const g of roundObj.games) {
+        const pack = state.localPackCache.get(`${roundNo}:${g.gameNo}`);
+        const sum = state.localSummaryCache.get(`${roundNo}:${g.gameNo}`);
+        const rawEvs = pack?.events?.length ? pack.events : (pack?.killFeed || sum?.killFeed || []).map(k => ({ type: 'kill', ...k }));
+        if (rawEvs.length) {
+          anyEv = true;
+          lines.push(`- **R${roundNo}-G${g.gameNo} (Seed #${g.seed})**：`);
+          for (const ev of rawEvs) {
+            const fmt = formatFeedEvent(ev, pack?.header || { players: players.map(p => ({ seatId: p.seatId, tankName: p.tankName })) });
+            lines.push(`  - \`[${fmt.tStr}s]\` ${fmt.text}`);
+          }
+        }
+      }
+      if (!anyEv) lines.push('- 暂无本机缓存的事件时间线（未在本机观赛的场次不作服务器补拉）。');
+    }
+    return lines.join('\n');
+  }
+
+  function exportRoundBundleJson(roundNo, isFinal) {
+    const room = state.room;
+    if (!room) return;
+    const { roundObj, totalGames, cachedGames, missingGames } = getRoundCacheInfo(room, roundNo);
+    if (!roundObj) {
+      toast(`第 ${roundNo} 轮尚未完赛，暂无可导出数据`, true);
+      return;
+    }
+    const markdownReport = buildRoundMarkdown(room, roundNo, isFinal);
+    const payload = {
+      format: 'arena_round_bundle_v1',
+      exportedAt: new Date().toISOString(),
+      roomCode: room.code,
+      roundNo,
+      isFinalRound: !!isFinal,
+      zeroBackfill: true,
+      includesSourceCode: false,
+      config: room.config,
+      players: (room.seats || [])
+        .filter(s => s.occupied)
+        .map(s => ({
+          seatId: s.seatId,
+          nickname: s.nickname,
+          tankName: s.tankName,
+          baseModel: s.baseModel,
+          version: s.currentVersion,
+          iterationNote: s.iterationNote,
+          shareSourceAfterMatch: !!s.shareSourceAfterMatch,
+        })),
+      standings: room.standings || [],
+      ...(isFinal ? { honors: room.honors || [], allRoundsSummary: room.completedRounds || [] } : {}),
+      roundSummary: roundObj,
+      cacheStats: {
+        totalGames,
+        cachedReplayCount: cachedGames.length,
+        missingReplayGames: missingGames,
+      },
+      markdownReport,
+      replays: cachedGames,
+    };
+    const fname = `arena_${room.code}_R${roundNo}${isFinal ? '_final' : ''}_data.json`;
+    triggerLocalDownload(fname, JSON.stringify(payload), 'application/json;charset=utf-8');
+    toast(`已零流量导出第 ${roundNo} 轮完整数据（含 ${cachedGames.length}/${totalGames} 局本地录像）`);
+  }
+
+  function exportRoundReportMd(roundNo, isFinal) {
+    const room = state.room;
+    if (!room) return;
+    const md = buildRoundMarkdown(room, roundNo, isFinal);
+    const fname = `arena_${room.code}_R${roundNo}${isFinal ? '_final' : ''}_report.md`;
+    triggerLocalDownload(fname, md, 'text/markdown;charset=utf-8');
+    toast(`已零流量导出第 ${roundNo} 轮战报 (${fname})`);
+  }
+
+  function renderReplayPickerInto(containerEl, room) {
+    if (!containerEl) return;
+    containerEl.innerHTML = '';
+    for (const r of room.completedRounds || []) {
+      const grp = document.createElement('div');
+      grp.className = 'replay-group';
+      const lbl = document.createElement('span');
+      lbl.className = 'replay-group-label';
+      lbl.textContent = `第 ${r.roundNo} 轮`;
+      grp.appendChild(lbl);
+      for (const g of r.games) {
+        const cached = state.localPackCache.has(`${r.roundNo}:${g.gameNo}`);
+        const b = document.createElement('button');
+        b.className = cached ? 'btn-xs' : 'btn-xs uncached';
+        b.disabled = !cached;
+        b.textContent = cached
+          ? `回放 R${r.roundNo}-G${g.gameNo} (${g.durationSec}s)`
+          : `R${r.roundNo}-G${g.gameNo} (未缓存)`;
+        b.title = cached ? '从本地缓存 60fps 回放（0 流量）' : '未在本机缓存，按零流量规则不向服务器补拉';
+        if (cached) {
+          b.onclick = () => startReplay(r.roundNo, g.gameNo);
+        }
+        grp.appendChild(b);
+      }
+      containerEl.appendChild(grp);
+    }
+  }
+
+  function seekReplayToFrame(targetIdx) {
+    if (!player.pack || !player.pack.frames.length) return;
+    const maxIdx = player.pack.frames.length - 1;
+    const idx = Math.max(0, Math.min(maxIdx, Math.round(targetIdx)));
+    const targetFrame = getUnpackedFrame(idx);
+    const nextFrame = getUnpackedFrame(Math.min(maxIdx, idx + 1));
+    if (!targetFrame) return;
+
+    // Reset cursors cleanly to match targetTime without audio spam
+    player.sfxCursor = 0;
+    player.eventCursor = 0;
+    player.wallSnapCursor = 0;
+    player.activeWalls = player.pack.header?.walls || null;
+    player.wallVer = 0;
+    state.killFeed = [];
+    state.feedEvents = [];
+    window.ArenaRenderer?.resetEffects(state.liveHeader);
+    processEventsAtTime(targetFrame.t, true);
+    renderKillFeed();
+
+    player.anchorFrame = idx;
+    player.anchorMs = performance.now();
+    const decorated = decorateFrameWithWalls(targetFrame, targetFrame, nextFrame);
+    state.liveFrame = decorated;
+    window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, decorated, 1 / 60);
+    renderMatchTelemetry();
+    updateReplayScrubberUI(idx, targetFrame.t);
+  }
+
+  function startReplay(roundNo, gameNo) {
+    const pack = state.localPackCache.get(`${roundNo}:${gameNo}`);
+    if (!pack) {
+      toast('本局未在本机缓存（按零流量规则不向服务器补拉）', true);
+      return;
+    }
+    stopPlayerLoop();
+    clearInterval(state.replayTimer);
+    state.replayMode = true;
+    state.liveHeader = pack.header;
+    state.killFeed = [];
+    state.feedEvents = [];
+    $('gameOverlayBanner').classList.add('hidden');
+    $('highlightToastBar')?.classList.add('hidden');
+    showView('viewMatch');
+
+    player.isReplay = true;
+    player.paused = false;
+    player.gameKey = `replay:${roundNo}:${gameNo}`;
+    player.speed = Math.max(1, Number(state.room?.playbackSpeed) || 1);
+    setupPackPlaybackState(pack);
+    player.anchorFrame = 0;
+    player.anchorMs = performance.now();
+
+    renderMatchHeader();
+    initTelemetryDom(pack.header);
+    renderKillFeed();
+    window.ArenaRenderer?.resetEffects(pack.header);
+    updateReplayScrubberUI(0, 0);
+    startRafLoop();
+  }
+
+  function renderResults(room) {
+    const honorsBox = $('honorsGrid');
+    honorsBox.innerHTML = (room.honors || []).map(h => `
+      <div class="honor-card">
+        <div class="honor-title">${escapeHtml(h.title)}</div>
+        <div class="honor-who">${escapeHtml(h.tankName)}</div>
+        <div class="muted small">${escapeHtml(h.detail)}</div>
+      </div>
+    `).join('');
+
+    const tbody = $('finalTable').querySelector('tbody');
+    tbody.innerHTML = (room.standings || []).map(row => `
+      <tr>
+        <td><strong>#${row.overallRank}</strong></td>
+        <td>${escapeHtml(row.nickname)}</td>
+        <td><strong>${escapeHtml(row.tankName)}</strong></td>
+        <td>${escapeHtml(row.baseModel)}</td>
+        <td>v${row.version}</td>
+        <td><strong style="color:#fbbf24">${row.totalScore}</strong></td>
+        <td>${row.roundScores[1]} / ${row.roundScores[2]} / ${row.roundScores[3]} / ${row.roundScores[4]}</td>
+        <td>${row.kills} / ${row.deaths} / ${row.suicides}</td>
+        <td>${row.avgSurvivalSec}s (${Math.round(row.avgSurvivalRatio * 100)}%)</td>
+        <td>${row.wins}</td>
+        <td>${row.avgMs} ms</td>
+      </tr>
+    `).join('');
+
+    const finalR = room.completedRounds?.length
+      ? room.completedRounds[room.completedRounds.length - 1].roundNo
+      : (room.maxRounds || 4);
+    const cacheInfo = getRoundCacheInfo(room, finalR);
+    $('resultsExportTitle').textContent = `终局数据导出（第 ${finalR} 轮完整数据 + 四轮总榜）与本地回放（100% 零流量）`;
+    $('resultsRoundCacheStatus').textContent = `第 ${finalR} 轮已缓存 ${cacheInfo.cachedGames.length}/${cacheInfo.totalGames} 局录像`;
+    $('btnExportFinalRoundJson').textContent = `📦 一键导出第 ${finalR} 轮完整数据与总榜 (.json)`;
+    renderReplayPickerInto($('resultsReplayPicker'), room);
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  // ── Event bindings ──
+  function syncJoinShareVisibility() {
+    const isPlayer = $('joinRole').value === 'player';
+    $('joinShareSourceWrap').classList.toggle('hidden', !isPlayer);
+  }
+  $('joinRole').onchange = syncJoinShareVisibility;
+  syncJoinShareVisibility();
+
+  $('btnCreateRoom').onclick = async () => {
+    try {
+      const data = await api('/api/rooms', {
+        method: 'POST',
+        body: JSON.stringify({
+          nickname: $('createNickname').value,
+          passcode: $('createPasscode').value,
+          initialSeats: Number($('createSeats').value),
+          iterationMinutes: Number($('createIterMin').value),
+          powerupsOn: $('createPowerups').checked,
+          progressiveScoring: $('createProgressive').checked,
+          shareSourceAfterMatch: $('createShareSource').checked,
+        }),
+      });
+      state.code = data.code;
+      state.token = data.token;
+      state.role = 'player';
+      $('createPasscode').value = '';
+      clearSavedSession(data.code);
+      connectWs(data.code, data.token);
+      onRoomState(data.state);
+      toast(`房间 ${data.code} 创建成功！`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+
+  $('btnJoinRoom').onclick = async () => {
+    try {
+      const code = $('joinCode').value.trim().toUpperCase();
+      if (!code) throw new Error('请输入房间号');
+      const role = $('joinRole').value;
+      clearSavedSession(code);
+      const data = await api(`/api/rooms/${code}/join`, {
+        method: 'POST',
+        body: JSON.stringify({
+          nickname: $('joinNickname').value,
+          role,
+          shareSourceAfterMatch: role === 'player' ? $('joinShareSource').checked : false,
+        }),
+      });
+      state.code = data.code;
+      state.token = data.token;
+      state.role = data.role;
+      connectWs(data.code, data.token);
+      onRoomState(data.state);
+      toast(data.role === 'spectator'
+        ? `已以观战身份加入房间 ${data.code}（不占参赛席位）`
+        : `已加入房间 ${data.code}（参赛席 #${data.seatId}）`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+
+  $('btnCopyInvite').onclick = () => {
+    const url = `${location.origin}/?room=${state.code}`;
+    copyText(`房间号：${state.code}\n直达链接：${url}`).then(
+      () => toast('已复制房间号与邀请链接！'),
+      () => toast(`房间号：${state.code}`)
+    );
+  };
+
+  function leaveCurrentRoom({ silent = false, useBeacon = false } = {}) {
+    const code = state.code;
+    const token = state.token;
+    const ws = state.ws;
+    if (!code || !token) {
+      if (!silent) resetToEntryView();
+      return;
+    }
+
+    clearSavedSession(code);
+    state.code = null;
+    state.token = null;
+    if (ws) {
+      try { ws.close(1000, 'Leave room'); } catch (_) {}
+    }
+
+    if (useBeacon && navigator.sendBeacon) {
+      try {
+        navigator.sendBeacon(
+          `/api/rooms/${code}/leave`,
+          new Blob([JSON.stringify({ token })], { type: 'application/json' })
+        );
+      } catch (_) {}
+    } else {
+      fetch(`/api/rooms/${code}/leave`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+        keepalive: true,
+      }).catch(() => {});
+    }
+
+    if (!silent) {
+      resetToEntryView('已退出房间，占位已清理；如需返回请重新输入房间号');
+    }
+  }
+
+  $('btnLeaveRoom').onclick = () => leaveCurrentRoom();
+  window.addEventListener('pagehide', () => leaveCurrentRoom({ silent: true, useBeacon: true }));
+
+  $('btnCapPlus').onclick = async () => {
+    try {
+      await api(`/api/rooms/${state.code}/capacity`, {
+        method: 'POST',
+        body: JSON.stringify({ token: state.token, capacity: state.room.seatCapacity + 1 }),
+      });
+    } catch (err) { toast(err.message, true); }
+  };
+  $('btnCapMinus').onclick = async () => {
+    try {
+      await api(`/api/rooms/${state.code}/capacity`, {
+        method: 'POST',
+        body: JSON.stringify({ token: state.token, capacity: state.room.seatCapacity - 1 }),
+      });
+    } catch (err) { toast(err.message, true); }
+  };
+
+  $('selBaseModel').onchange = () => {
+    $('customModelWrap').classList.toggle('hidden', $('selBaseModel').value !== 'Custom');
+  };
+  $('inpTankName').oninput = () => { $('inpTankName').dataset.dirty = '1'; };
+
+  function currentMeta() {
+    const bm = $('selBaseModel').value === 'Custom'
+      ? ($('inpCustomModel').value.trim() || 'Custom')
+      : $('selBaseModel').value;
+    return {
+      tankName: $('inpTankName').value.trim(),
+      baseModel: bm,
+      iterationNote: $('inpIterNote').value.trim(),
+    };
+  }
+
+  async function handleCodeUpload(file) {
+    if (!file) return;
+    try {
+      const code = await file.text();
+      const box = $('preflightResult');
+      box.className = 'preflight-box';
+      box.textContent = '正在隔离沙盒中运行 3 秒空白迷宫体检...';
+      box.classList.remove('hidden');
+
+      const report = await api(`/api/rooms/${state.code}/preflight`, {
+        method: 'POST',
+        body: JSON.stringify({ token: state.token, code, ...currentMeta() }),
+      });
+
+      if (report.ok) {
+        box.className = 'preflight-box ok';
+        const warn = report.warnings?.length ? `\n提示：${report.warnings.join('；')}` : '';
+        box.textContent = `体检通过！版本 v${report.version} (${report.diffStats?.label || ''})\n适配方式：${report.adapterType}\n平均耗时：${report.avgMs} ms/帧（峰值 ${report.maxMs} ms）· ${report.codeLines} 行${warn}`;
+        toast('代码通过 3 秒沙盒体检，可以点击准备！');
+      } else {
+        box.className = 'preflight-box err';
+        box.innerHTML = `<div><strong>体检未通过：</strong>${escapeHtml(report.error)}</div><button id="btnCopyErrFix" class="btn-xs" style="margin-top:8px">一键复制报错给 AI 修复</button>`;
+        $('btnCopyErrFix').onclick = () => {
+          const prompt = `我的参赛坦克 JS 代码在 3 秒空场体检中失败，请帮我修复并保持单文件纯 JS（TT.registerAI 接口，动态读取 obs.cols/rows/walls）：\n错误信息：${report.error}`;
+          copyText(prompt).then(
+            () => toast('已复制修复 Prompt'),
+            err => toast(err.message, true)
+          );
+        };
+      }
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  $('fileCodeInput').onchange = e => handleCodeUpload(e.target.files[0]);
+  const dz = $('dropZone');
+  dz.ondragover = e => { e.preventDefault(); dz.classList.add('dragover'); };
+  dz.ondragleave = () => dz.classList.remove('dragover');
+  dz.ondrop = e => {
+    e.preventDefault(); dz.classList.remove('dragover');
+    if (e.dataTransfer.files?.length) handleCodeUpload(e.dataTransfer.files[0]);
+  };
+
+  $('btnToggleReady').onclick = async () => {
+    try {
+      const mySeat = state.room.seats.find(s => s.seatId === state.room.mySeatId);
+      await api(`/api/rooms/${state.code}/ready`, {
+        method: 'POST',
+        body: JSON.stringify({ token: state.token, ready: !mySeat.ready, ...currentMeta() }),
+      });
+    } catch (err) { toast(err.message, true); }
+  };
+
+  $('btnCarryOver').onclick = async () => {
+    try {
+      await api(`/api/rooms/${state.code}/carryover`, {
+        method: 'POST',
+        body: JSON.stringify({ token: state.token, ...currentMeta() }),
+      });
+      toast('已沿用上一版代码并设为准备！');
+    } catch (err) { toast(err.message, true); }
+  };
+
+  $('btnCopyDiagPrompt').onclick = async () => {
+    try {
+      const r = state.room.currentRound - 1;
+      const d = await api(`/api/rooms/${state.code}/diagnostic?token=${state.token}&round=${r}`);
+      await copyText(d.markdown);
+      toast(`已复制第 ${r} 轮战报诊断与 AI 迭代 Prompt！`);
+    } catch (err) { toast(err.message, true); }
+  };
+
+  $('btnDownloadDiagMd').onclick = async () => {
+    try {
+      const r = state.room.currentRound - 1;
+      const res = await fetch(`/api/rooms/${state.code}/diagnostic?token=${state.token}&round=${r}&format=md`);
+      if (!res.ok) throw new Error('下载失败');
+      const text = await res.text();
+      const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `diag_${state.code}_R${r}_seat${state.room.mySeatId}.md`;
+      a.click();
+    } catch (err) { toast(err.message, true); }
+  };
+
+  $('btnCopyCurlCmds').onclick = async () => {
+    try {
+      const r = state.room.currentRound - 1;
+      const base = location.origin;
+      const cmds = [
+        `# 1. 拉取第 ${r} 轮个人战报诊断 (.md)`,
+        `curl -s "${base}/api/rooms/${state.code}/diagnostic?token=${state.token}&round=${r}&format=md" -o round${r}_diag.md`,
+        `# 2. 让你的 AI 把新代码提交到 3 秒空白迷宫预检（不会打正式对手，100% 公平）`,
+        `# POST ${base}/api/rooms/${state.code}/preflight  JSON: { token: "${state.token}", code: "<JS源码>", tankName: "...", baseModel: "...", iterationNote: "..." }`,
+      ].join('\n');
+      await copyText(cmds);
+      toast('已复制 AI 专属拉取与预检命令！');
+    } catch (err) { toast(err.message, true); }
+  };
+
+  $('btnDownloadDiagJson').onclick = async () => {
+    try {
+      const r = state.room.currentRound - 1;
+      const d = await api(`/api/rooms/${state.code}/diagnostic?token=${state.token}&round=${r}`);
+      const blob = new Blob([JSON.stringify(d.json, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `diag_${state.code}_R${r}_seat${state.room.mySeatId}.json`;
+      a.click();
+    } catch (err) { toast(err.message, true); }
+  };
+
+  $('btnStartRound').onclick = async () => {
+    try {
+      await api(`/api/rooms/${state.code}/start`, {
+        method: 'POST',
+        body: JSON.stringify({ token: state.token }),
+      });
+    } catch (err) { toast(err.message, true); }
+  };
+
+  function syncXRayButton() {
+    const on = window.ArenaRenderer?.getXRay() || false;
+    const btn = $('btnToggleXRay');
+    if (!btn) return;
+    btn.classList.toggle('active', on);
+    btn.textContent = on ? '🔬 透视开' : '🔬 弹道透视';
+  }
+  function syncBannerButton() {
+    const btn = $('btnToggleBanner');
+    if (!btn) return;
+    btn.classList.toggle('active', state.bannerEnabled);
+    btn.textContent = state.bannerEnabled ? '📢 播报条开' : '📢 播报条关';
+  }
+  function syncSoundButton() {
+    const muted = window.ArenaAudio?.isMuted() || false;
+    const btn = $('btnToggleSound');
+    btn.textContent = muted ? '🔇 静音' : '🔊 音效开';
+    btn.classList.toggle('muted', muted);
+  }
+  syncXRayButton();
+  syncBannerButton();
+  syncSoundButton();
+
+  $('btnToggleXRay').onclick = () => {
+    const next = !(window.ArenaRenderer?.getXRay());
+    window.ArenaRenderer?.setXRay(next);
+    syncXRayButton();
+    if (state.liveHeader && state.liveFrame) {
+      window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, state.liveFrame);
+    }
+  };
+  $('btnToggleBanner').onclick = () => {
+    state.bannerEnabled = !state.bannerEnabled;
+    if (!state.bannerEnabled) $('highlightToastBar')?.classList.add('hidden');
+    syncBannerButton();
+  };
+  $('btnToggleSound').onclick = () => {
+    const nextMuted = !(window.ArenaAudio?.isMuted());
+    window.ArenaAudio?.setMuted(nextMuted);
+    syncSoundButton();
+  };
+
+  $('arenaCanvas').onclick = e => {
+    if (!state.liveHeader || !state.liveFrame || !window.ArenaRenderer?.getXRay()) return;
+    const pinned = window.ArenaRenderer.pinXRayAtCanvas($('arenaCanvas'), state.liveHeader, state.liveFrame, e.clientX, e.clientY);
+    window.renderArenaCanvas($('arenaCanvas'), state.liveHeader, state.liveFrame);
+    if (pinned) {
+      const p = (state.liveHeader.players || []).find(x => x.seatId === pinned);
+      toast(`X-Ray 已锁定 ${p ? p.tankName : `#${pinned}`}`);
+    }
+  };
+
+  document.querySelectorAll('.sort-btn').forEach(btn => {
+    btn.onclick = () => {
+      state.sortMode = btn.dataset.sort === 'game' ? 'game' : 'total';
+      document.querySelectorAll('.sort-btn').forEach(b => b.classList.toggle('active', b.dataset.sort === state.sortMode));
+      renderMatchTelemetry();
+    };
+  });
+
+  $('btnReplayPlayPause').onclick = () => {
+    if (!state.replayMode || !player.pack) return;
+    const maxIdx = Math.max(0, player.pack.frames.length - 1);
+    if (player.paused || !player.active) {
+      if (player.anchorFrame >= maxIdx) {
+        seekReplayToFrame(0);
+      } else {
+        player.anchorMs = performance.now();
+      }
+      startRafLoop();
+    } else {
+      const elapsedSec = Math.max(0, (performance.now() - player.anchorMs) / 1000);
+      const curIdx = Math.min(maxIdx, Math.floor(player.anchorFrame + elapsedSec * player.fps * player.speed));
+      player.anchorFrame = curIdx;
+      player.paused = true;
+      stopPlayerLoop();
+      $('btnReplayPlayPause').textContent = '▶ 继续';
+    }
+  };
+
+  $('replayScrubber').oninput = e => {
+    if (!state.replayMode || !player.pack) return;
+    player.paused = true;
+    stopPlayerLoop();
+    $('btnReplayPlayPause').textContent = '▶ 继续';
+    seekReplayToFrame(Number(e.target.value));
+  };
+
+  document.querySelectorAll('.speed-btn').forEach(btn => {
+    btn.onclick = async () => {
+      const spd = Number(btn.dataset.speed) || 1;
+      if (state.replayMode) {
+        if (player.pack && player.active) {
+          const now = performance.now();
+          const cur = player.anchorFrame + ((now - player.anchorMs) / 1000) * player.fps * player.speed;
+          player.anchorFrame = Math.min(player.pack.frames.length - 1, Math.max(0, cur));
+          player.anchorMs = now;
+        }
+        player.speed = spd;
+        document.querySelectorAll('.speed-btn').forEach(b => b.classList.toggle('active', Number(b.dataset.speed) === spd));
+        return;
+      }
+      if (!state.room?.isHost) return;
+      try {
+        await api(`/api/rooms/${state.code}/playback`, {
+          method: 'POST',
+          body: JSON.stringify({ token: state.token, speed: spd }),
+        });
+      } catch (err) { toast(err.message, true); }
+    };
+  });
+
+  $('btnSkipGame').onclick = async () => {
+    try {
+      await api(`/api/rooms/${state.code}/playback`, {
+        method: 'POST',
+        body: JSON.stringify({ token: state.token, skipGame: true }),
+      });
+    } catch (err) { toast(err.message, true); }
+  };
+
+  $('btnExitReplay').onclick = () => {
+    stopPlayerLoop();
+    state.replayMode = false;
+    clearInterval(state.replayTimer);
+    onRoomState(state.room);
+  };
+
+  $('btnExportLobbyRoundJson').onclick = () => {
+    const rounds = state.room?.completedRounds || [];
+    if (!rounds.length) return;
+    exportRoundBundleJson(rounds[rounds.length - 1].roundNo, false);
+  };
+  $('btnExportLobbyRoundMd').onclick = () => {
+    const rounds = state.room?.completedRounds || [];
+    if (!rounds.length) return;
+    exportRoundReportMd(rounds[rounds.length - 1].roundNo, false);
+  };
+  $('btnExportFinalRoundJson').onclick = () => {
+    const rounds = state.room?.completedRounds || [];
+    const finalR = rounds.length ? rounds[rounds.length - 1].roundNo : (state.room?.maxRounds || 4);
+    exportRoundBundleJson(finalR, true);
+  };
+  $('btnExportFinalRoundMd').onclick = () => {
+    const rounds = state.room?.completedRounds || [];
+    const finalR = rounds.length ? rounds[rounds.length - 1].roundNo : (state.room?.maxRounds || 4);
+    exportRoundReportMd(finalR, true);
+  };
+
+  $('btnLoadAudit').onclick = async () => {
+    try {
+      const data = await api(`/api/rooms/${state.code}/audit?token=${state.token}`);
+      const box = $('auditContainer');
+      box.classList.remove('hidden');
+      box.innerHTML = '';
+      for (const p of data.players) {
+        const div = document.createElement('div');
+        div.className = 'audit-player';
+        const consentBadge = p.shareSourceAfterMatch
+          ? '<span class="badge ok">已同意赛后公开</span>'
+          : '<span class="badge lock">赛后源码保密</span>';
+        div.innerHTML = `<div class="audit-head"><strong>#${p.seatId} ${escapeHtml(p.tankName)} (${escapeHtml(p.nickname)} · ${escapeHtml(p.baseModel)})</strong>${consentBadge}</div>`;
+        const tabs = document.createElement('div');
+        tabs.className = 'audit-tabs';
+
+        if (!p.shareSourceAfterMatch) {
+          p.versions.forEach(v => {
+            const tag = document.createElement('span');
+            tag.className = 'badge';
+            tag.textContent = `v${v.version} (${v.diffStats?.label || ''}${v.avgMs != null ? ` · ${v.avgMs}ms` : ''})`;
+            tabs.appendChild(tag);
+          });
+          div.appendChild(tabs);
+          const locked = document.createElement('div');
+          locked.className = 'audit-locked';
+          locked.textContent = '🔒 该选手入场前未勾选「同意赛后公开源码」，源码按约定严格保密，服务端未下发源码内容。';
+          div.appendChild(locked);
+          box.appendChild(div);
+          continue;
+        }
+
+        let currentVer = p.versions[p.versions.length - 1] || null;
+        const pre = document.createElement('pre');
+        pre.className = 'code-view';
+        const renderVer = v => {
+          currentVer = v;
+          if (!v) return;
+          pre.textContent = `// 迭代说明：${v.iterationNote || '无'}\n// 平均耗时：${v.avgMs ?? '—'} ms/帧\n\n${v.code || ''}`;
+        };
+
+        p.versions.forEach((v, idx) => {
+          const b = document.createElement('button');
+          b.className = `btn-xs ${idx === p.versions.length - 1 ? 'active' : ''}`;
+          b.textContent = `v${v.version} (${v.diffStats?.label || ''})`;
+          b.onclick = () => {
+            tabs.querySelectorAll('button').forEach(x => x.classList.remove('active'));
+            b.classList.add('active');
+            renderVer(v);
+          };
+          tabs.appendChild(b);
+        });
+        renderVer(currentVer);
+
+        const actions = document.createElement('div');
+        actions.className = 'audit-actions';
+        const btnCopy = document.createElement('button');
+        btnCopy.className = 'btn-xs';
+        btnCopy.textContent = '复制当前版本';
+        btnCopy.onclick = async () => {
+          if (!currentVer?.code) return;
+          try {
+            await copyText(currentVer.code);
+            toast(`已复制 ${p.tankName} v${currentVer.version} 源码`);
+          } catch (err) { toast(err.message, true); }
+        };
+        const btnDl = document.createElement('button');
+        btnDl.className = 'btn-xs';
+        btnDl.textContent = '下载 .js';
+        btnDl.onclick = () => {
+          if (!currentVer?.code) return;
+          const safeName = String(p.tankName || 'tank').replace(/[^\w\-\u4e00-\u9fa5]+/g, '_');
+          const blob = new Blob([currentVer.code], { type: 'application/javascript;charset=utf-8' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = `seat${p.seatId}_${safeName}_v${currentVer.version}.js`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+        };
+        actions.appendChild(btnCopy);
+        actions.appendChild(btnDl);
+
+        div.appendChild(tabs);
+        div.appendChild(actions);
+        div.appendChild(pre);
+        box.appendChild(div);
+      }
+    } catch (err) { toast(err.message, true); }
+  };
+
+  // Doc modal
+  document.querySelectorAll('.btn-doc').forEach(btn => {
+    btn.onclick = async () => {
+      try {
+        const data = await api(`/api/docs/${btn.dataset.doc}`);
+        state.currentDocMarkdown = data.content || '';
+        $('docModalTitle').textContent = data.title;
+        $('docModalBody').innerHTML = renderMarkdownBasic(data.content);
+        $('docModal').classList.remove('hidden');
+      } catch (err) { toast(err.message, true); }
+    };
+  });
+  $('btnCopyDoc').onclick = async () => {
+    try {
+      if (!state.currentDocMarkdown) return;
+      await copyText(state.currentDocMarkdown);
+      toast('已复制当前文档全文！');
+    } catch (err) { toast(err.message, true); }
+  };
+  $('btnCloseDoc').onclick = () => $('docModal').classList.add('hidden');
+  document.querySelector('.modal-backdrop').onclick = () => $('docModal').classList.add('hidden');
+
+  // Load server public config (optional passcode prompt)
+  api('/api/config').then(cfg => {
+    if (cfg.requirePasscode) $('passcodeWrap').classList.remove('hidden');
+  }).catch(() => {});
+
+  // Auto-fill ?room=CODE
+  const qRoom = new URLSearchParams(location.search).get('room');
+  if (qRoom) {
+    $('joinCode').value = qRoom.toUpperCase();
+  }
+})();
