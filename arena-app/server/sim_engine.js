@@ -309,6 +309,7 @@ function runSimulationPhase({
   roundNo,
   gameNo,
   progressTotalSec,
+  frameStride = 2,
   hooks,
   accum,
 }) {
@@ -444,7 +445,7 @@ function runSimulationPhase({
     }
 
     const needSlice = !R.ending && tick % 4 === 0;
-    const needFrame = tick % 2 === 0;
+    const needFrame = tick % frameStride === 0;
     if (needSlice || needFrame) {
       const activeBySeat = new Map();
       for (const item of activeList) {
@@ -595,8 +596,11 @@ function runGame(params, hooks = {}) {
     mapSize = 'auto',
     overtimeOn = true,
     overtimeMaxSec: rawOvertimeMaxSec,
+    frameStride: rawFrameStride = 2,
+    fixedSeatColors = null,
     players, // [{ seatId, tankName, baseModel, version, code }]
   } = params;
+  const frameStride = Math.max(1, Math.min(12, Math.round(Number(rawFrameStride) || 2)));
   const overtimeMaxSec = rawOvertimeMaxSec != null
     ? rawOvertimeMaxSec
     : (maxGameSec >= 30 ? 45 : Math.max(3, Math.round(maxGameSec)));
@@ -604,7 +608,9 @@ function runGame(params, hooks = {}) {
   const count = players.length;
   const { cols, rows } = resolveBoardSize(count, mapSize);
   const rawDynColors = generateDynamicColors(count);
-  const seatColors = Object.fromEntries(players.map((p, i) => [p.seatId, rawDynColors[i + 1]]));
+  const seatColors = fixedSeatColors
+    ? Object.fromEntries(players.map((p, i) => [p.seatId, [...(fixedSeatColors[p.seatId] || rawDynColors[i + 1] || [80, 80, 80])]]))
+    : Object.fromEntries(players.map((p, i) => [p.seatId, rawDynColors[i + 1]]));
 
   const TT = createIsolatedEngine(count, cols, rows, seed);
   const sandboxedList = setupPlayersOnEngine(TT, players, seed, seatColors, roundNo, gameNo, powerupsOn);
@@ -642,6 +648,7 @@ function runGame(params, hooks = {}) {
     roundNo,
     gameNo,
     progressTotalSec: maxGameSec,
+    frameStride,
     hooks,
     accum,
   });
@@ -719,6 +726,7 @@ function runGame(params, hooks = {}) {
         roundNo,
         gameNo,
         progressTotalSec: otStartSec + overtimeMaxSec,
+        frameStride,
         hooks,
         accum,
       });

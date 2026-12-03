@@ -9,6 +9,7 @@ const { URL } = require('url');
 const { WebSocketServer } = require('ws');
 const { RoomManager, MAX_ROOM_SEATS } = require('./room_manager');
 const { createPasscodeStore } = require('./passcode_store');
+const { LadderManager } = require('./ladder_manager');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const DOCS_DIR = path.join(__dirname, '..', 'docs');
@@ -166,6 +167,17 @@ function createArenaServer(opts = {}) {
   const passcodeErrMsg = passcodeHint
     ? `建房口令无效或已被使用销毁（${passcodeHint}）。`
     : '建房口令无效或已被使用销毁，请向管理员领取新的一次性口令。';
+  const ladderPassErrMsg = passcodeHint
+    ? `天梯专用口令无效或已被使用（${passcodeHint}）。`
+    : '天梯专用口令无效或已被使用，请向管理员获取天梯口令。';
+  const ladder = new LadderManager({
+    ...opts,
+    passcodeStore,
+    passcodeErrMsg: ladderPassErrMsg,
+    shouldYieldToRooms: () => manager.hasActiveRunningRoom(),
+  });
+  const limitLadderAuth = createRateLimiter(12);
+  const limitLadderChallenge = createRateLimiter(6);
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -190,7 +202,68 @@ function createArenaServer(opts = {}) {
           maxRoomSeats: MAX_ROOM_SEATS,
           passcodeHint,
           contactId,
+          ladder: ladder.getPublicState().rules,
         });
+      }
+
+      // 0) Ladder (天梯赛) API
+      if (p === '/api/ladder' && req.method === 'GET') {
+        return sendJson(res, 200, ladder.getPublicState(url.searchParams.get('token')), req);
+      }
+
+      if (p === '/api/ladder/auth' && req.method === 'POST') {
+        if (!limitLadderAuth(clientIp)) {
+          return sendJson(res, 429, { error: '口令验证过于频繁，请 1 分钟后再试。' });
+        }
+        const body = await readJsonBody(req);
+        const result = ladder.authenticateOrRegister({
+          passcode: body.passcode,
+          nickname: body.nickname,
+          baseModel: body.baseModel,
+          mode: body.mode === 'recover' ? 'recover' : 'auto',
+        });
+        return sendJson(res, 200, result, req);
+      }
+
+      if (p === '/api/ladder/challenge' && req.method === 'POST') {
+        if (!limitLadderChallenge(clientIp)) {
+          return sendJson(res, 429, { error: '挑战提交过于频繁，请稍后再试。' });
+        }
+        const body = await readJsonBody(req, 512 * 1024);
+        const result = await ladder.startChallenge(body);
+        return sendJson(res, 200, result, req);
+      }
+
+      const mLadderJob = /^\/api\/ladder\/jobs\/([A-Za-z0-9_]+)$/.exec(p);
+      if (mLadderJob && req.method === 'GET') {
+        const job = ladder.serializeJob(mLadderJob[1]);
+        if (!job) return sendJson(res, 404, { error: '挑战任务不存在或已过期' });
+        return sendJson(res, 200, job, req);
+      }
+
+      if (p === '/api/ladder/record' && req.method === 'GET') {
+        const wire = ladder.getLatestRecordWire(url.searchParams.get('token'));
+        if (!wire) return sendJson(res, 404, { error: '你还没有挑战记录' });
+        const headers = {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'private, no-cache',
+          'ETag': wire.etag,
+          'Vary': 'Accept-Encoding',
+        };
+        if (req.headers['if-none-match'] === wire.etag) {
+          res.writeHead(304, headers);
+          res.end();
+          return;
+        }
+        if (canGzip(req)) {
+          res.writeHead(200, { ...headers, 'Content-Encoding': 'gzip' });
+          res.end(wire.gzBuf);
+        } else {
+          res.writeHead(200, headers);
+          res.end(zlib.gunzipSync(wire.gzBuf));
+        }
+        return;
       }
 
       // 1) Docs API
@@ -250,12 +323,21 @@ function createArenaServer(opts = {}) {
           return sendJson(res, 429, { error: '建房过于频繁，请 1 分钟后再试。' });
         }
         const body = await readJsonBody(req);
-        if (passcodeStore.isEnabled() && !passcodeStore.peekValid(body.passcode)) {
-          return sendJson(res, 403, { error: passcodeErrMsg });
+        if (passcodeStore.isEnabled()) {
+          const chk = passcodeStore.inspect
+            ? passcodeStore.inspect(body.passcode, 'room')
+            : { ok: passcodeStore.peekValid(body.passcode, 'room') };
+          if (!chk.ok) {
+            const msg = chk.reason === 'wrong_scope'
+              ? '该口令为「天梯赛专用口令」，不能用于多人混战建房；请使用建房口令（TANK- 开头）。'
+              : passcodeErrMsg;
+            return sendJson(res, 403, { error: msg });
+          }
         }
         const { room, token, seatId } = manager.createRoom(body);
         if (passcodeStore.isEnabled()) {
           const burned = passcodeStore.consume(body.passcode, {
+            scope: 'room',
             roomCode: room.code,
             host: String(body.nickname || '房主').slice(0, 24),
           });
@@ -453,6 +535,7 @@ function createArenaServer(opts = {}) {
   wss.on('close', () => {
     clearInterval(heartbeat);
     if (typeof manager.destroy === 'function') manager.destroy();
+    ladder.destroy();
   });
 
   wss.on('connection', (ws, req) => {
@@ -468,7 +551,7 @@ function createArenaServer(opts = {}) {
     }
   });
 
-  return { server, wss, manager };
+  return { server, wss, manager, ladder };
 }
 
 if (require.main === module) {

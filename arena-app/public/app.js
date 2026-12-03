@@ -133,7 +133,7 @@
   }
 
   function showView(name) {
-    ['viewEntry', 'viewLobby', 'viewMatch', 'viewResults'].forEach(v => $(v).classList.add('hidden'));
+    ['viewPortal', 'viewEntry', 'viewLadder', 'viewLobby', 'viewMatch', 'viewResults'].forEach(v => $(v)?.classList.add('hidden'));
     $(name).classList.remove('hidden');
   }
 
@@ -160,6 +160,7 @@
     state.killFeed = [];
     state.feedEvents = [];
     state.replayMode = false;
+    state.ladderReplay = false;
     state.latestDiagnostic = null;
     state.lobbyLeftTab = 'standings';
     state.lobbyStandingsTab = 'total';
@@ -566,6 +567,7 @@
   }
 
   function onRoomState(room) {
+    state.ladderReplay = false;
     state.room = room;
     state.role = room.mySeatId ? 'player' : 'spectator';
     if (room.phase === 'ROUND_RUNNING' && room.liveHeader && !state.liveHeader) {
@@ -830,7 +832,9 @@
   function renderMatchHeader() {
     const h = state.liveHeader || state.room?.liveHeader;
     if (!h) return;
-    $('matchStageBadge').textContent = state.replayMode
+    $('matchStageBadge').textContent = state.ladderReplay
+      ? `天梯回放 · 第 ${h.gameNo}/${h.totalGames || 10} 局${h.swapped ? '（换边）' : ''}`
+      : state.replayMode
       ? `本地录像回放 R${h.roundNo} · G${h.gameNo}`
       : `第 ${h.roundNo}/${state.room?.maxRounds || 4} 轮 · 第 ${h.gameNo}/${h.totalGames} 局`;
     $('matchSeed').textContent = `Seed #${h.seed} · ${h.cols}×${h.rows}`;
@@ -845,7 +849,7 @@
     $('replayScrubBar')?.classList.toggle('hidden', !state.replayMode);
     const exitBtn = $('btnExitReplay');
     exitBtn.classList.toggle('hidden', !state.replayMode);
-    exitBtn.textContent = state.room?.phase === 'FINISHED' ? '返回结算总榜' : '返回迭代大厅';
+    exitBtn.textContent = state.ladderReplay ? '返回天梯' : state.room?.phase === 'FINISHED' ? '返回结算总榜' : '返回迭代大厅';
   }
 
   function seatRgbCss(header, seatId) {
@@ -2088,7 +2092,7 @@
     $('videoExportModal')?.classList.add('hidden');
   }
 
-  function startGameVideoExport(pack) {
+  function startGameVideoExport(pack, exportOpts = {}) {
     if (!pack || !pack.header || !pack.frames?.length) {
       toast('本局未在本机缓存或暂无可录制帧（仅可录制本机已缓存录像）', true);
       return;
@@ -2116,11 +2120,14 @@
     if (statusEl) statusEl.textContent = `正在初始化第 ${pack.header.roundNo} 轮第 ${pack.header.gameNo} 局视频编码器...`;
     modal?.classList.remove('hidden');
 
-    const baseScoreMap = Object.fromEntries((state.room?.standings || []).map(s => [s.seatId, s.totalScore]));
+    const isLadder = Boolean(exportOpts.isLadder || state.ladderReplay);
+    const baseScoreMap = isLadder
+      ? {}
+      : Object.fromEntries((state.room?.standings || []).map(s => [s.seatId, s.totalScore]));
     const job = exporter.exportGameVideo(pack, {
-      roomCode: state.room?.code || '',
+      roomCode: isLadder ? 'LADDER' : (state.room?.code || ''),
       baseScoreMap,
-      sortMode: state.sortMode,
+      sortMode: isLadder ? 'game' : state.sortMode,
       xray: window.ArenaRenderer?.getXRay?.() || false,
       onProgress: p => {
         if (barFill) barFill.style.width = `${p.pct}%`;
@@ -2228,12 +2235,13 @@
   function startReplay(roundNo, gameNo) {
     const pack = state.localPackCache.get(`${roundNo}:${gameNo}`);
     if (!pack) {
-      toast('本局未在本机缓存（按零流量规则不向服务器补拉）', true);
+      toast(roundNo === 'L' ? '该局回放尚未加载' : '本局未在本机缓存（按零流量规则不向服务器补拉）', true);
       return;
     }
     stopPlayerLoop();
     clearInterval(state.replayTimer);
     state.replayMode = true;
+    state.ladderReplay = roundNo === 'L';
     state.liveHeader = pack.header;
     state.killFeed = [];
     state.feedEvents = [];
@@ -2766,6 +2774,11 @@
     stopPlayerLoop();
     state.replayMode = false;
     clearInterval(state.replayTimer);
+    if (state.ladderReplay) {
+      state.ladderReplay = false;
+      showView('viewLadder');
+      return;
+    }
     onRoomState(state.room);
   };
 
@@ -2917,8 +2930,630 @@
   $('btnCloseDoc').onclick = () => $('docModal').classList.add('hidden');
   document.querySelector('.modal-backdrop').onclick = () => $('docModal').classList.add('hidden');
 
+  // ══════════════════════════ 天梯赛 (Ladder) ══════════════════════════
+  const GATEKEEPER_ID = 'gatekeeper_fablev2';
+  const ladder = {
+    authToken: (() => { try { return localStorage.getItem('ladder_auth') || ''; } catch (_) { return ''; } })(),
+    requirePasscode: true,
+    data: null,
+    record: null,
+    recordLoading: false,
+    pollTimer: null,
+    pollingJobId: '',
+    authMode: 'register',
+    target: null,
+    fileCode: '',
+    fileName: '',
+    submitting: false,
+  };
+
+  function ladderSaveToken(tok) {
+    ladder.authToken = tok || '';
+    try {
+      if (tok) localStorage.setItem('ladder_auth', tok);
+      else localStorage.removeItem('ladder_auth');
+    } catch (_) {}
+  }
+
+  // Tiny IndexedDB cache: keep ONLY the latest challenge record locally (0 repeat traffic)
+  function idbOpen() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') return reject(new Error('no idb'));
+      const req = indexedDB.open('arena_ladder', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('records');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function idbGet(key) {
+    try {
+      const db = await idbOpen();
+      return await new Promise(resolve => {
+        const tx = db.transaction('records', 'readonly');
+        const r = tx.objectStore('records').get(key);
+        r.onsuccess = () => resolve(r.result || null);
+        r.onerror = () => resolve(null);
+      });
+    } catch (_) { return null; }
+  }
+  async function idbPutLatest(key, val) {
+    try {
+      const db = await idbOpen();
+      await new Promise(resolve => {
+        const tx = db.transaction('records', 'readwrite');
+        const store = tx.objectStore('records');
+        store.clear();
+        store.put(val, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch (_) {}
+  }
+
+  function openLadderView() {
+    showView('viewLadder');
+    loadLadder();
+  }
+
+  async function loadLadder() {
+    try {
+      const data = await api(`/api/ladder${ladder.authToken ? `?token=${encodeURIComponent(ladder.authToken)}` : ''}`);
+      if (ladder.authToken && !data.me) ladderSaveToken('');
+      ladder.data = data;
+      renderLadder();
+      if (data.me?.activeJobId && ladder.pollingJobId !== data.me.activeJobId) {
+        startLadderPolling(data.me.activeJobId);
+      }
+      if (data.me?.latestChallengeMeta) {
+        loadLadderRecord(false);
+      } else {
+        ladder.record = null;
+        renderLadderRecord();
+      }
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  function renderLadder() {
+    const d = ladder.data;
+    if (!d) return;
+    const rules = d.rules || {};
+    $('ladderRulePills').innerHTML = [
+      `<span class="meta-pill accent">1v1 单挑</span>`,
+      `<span class="meta-pill">${rules.pairsCount || 5} 组地图 × 正反换边 = ${rules.maxGames || 10} 局</span>`,
+      `<span class="meta-pill">先胜 ${rules.earlyStopWins || 6} 局提前结束</span>`,
+      `<span class="meta-pill">地形 ${String(rules.mapSize || '7x7').replace('x', '×')}</span>`,
+      `<span class="meta-pill ot">击败守门员 Fable v2 方可入榜</span>`,
+    ].join('');
+
+    const me = d.me;
+    const idBox = $('ladderIdentityBox');
+    if (me) {
+      idBox.innerHTML = `
+        <span class="id-name">${escapeHtml(me.nickname)}</span>
+        <span class="badge model">${escapeHtml(me.baseModel)}</span>
+        <span class="badge">${me.ranked ? `第 ${me.rank} 名` : '未入榜'}</span>
+        <span class="muted small">胜 ${me.wins} / ${me.totalMatches}</span>
+        <button type="button" id="btnLadderLogout" class="btn-xs">退出身份</button>`;
+      $('btnLadderLogout').onclick = () => {
+        ladderSaveToken('');
+        ladder.record = null;
+        stopLadderPolling();
+        $('ladderJobCard').classList.add('hidden');
+        loadLadder();
+      };
+    } else {
+      idBox.innerHTML = `
+        <span class="muted small">未验证身份 · 首次挑战时用口令注册专属昵称</span>
+        <button type="button" id="btnLadderLogin" class="btn-xs">口令找回身份</button>`;
+      $('btnLadderLogin').onclick = () => openLadderModal(null, 'recover');
+    }
+
+    const rows = [];
+    const myRank = me?.ranked ? me.rank : null;
+    for (const s of d.standings || []) {
+      const isMe = me && s.playerId === me.playerId;
+      let btn = '';
+      if (isMe) {
+        btn = s.rank === 1
+          ? `<button type="button" class="btn-xs btn-challenge" data-target="${s.playerId}">更新守擂</button>`
+          : `<span class="muted small">我</span>`;
+      } else if (myRank != null && s.rank > myRank) {
+        btn = `<span class="muted small">—</span>`;
+      } else {
+        btn = `<button type="button" class="btn-xs btn-challenge" data-target="${s.playerId}">挑战他</button>`;
+      }
+      const medal = s.rank <= 3 ? ` r${s.rank}` : '';
+      rows.push(`
+        <tr class="${isMe ? 'me-row' : ''}">
+          <td><span class="rank-medal${medal}">#${s.rank}</span></td>
+          <td><span class="ladder-nick">${escapeHtml(s.nickname)}</span></td>
+          <td>${escapeHtml(s.baseModel)}</td>
+          <td><span class="ladder-wl">${s.wins}/${s.totalMatches}</span></td>
+          <td style="text-align:right">${btn}</td>
+        </tr>`);
+    }
+    if (!rows.length) {
+      rows.push(`<tr><td colspan="5" class="ladder-empty">榜单虚位以待 · 第一个击败守门员 Fable v2 的人将登顶第 1 名</td></tr>`);
+    }
+    const gk = d.gatekeeper || {};
+    const gkBtn = myRank
+      ? `<span class="muted small">已通过</span>`
+      : `<button type="button" class="btn-xs btn-challenge" data-target="${GATEKEEPER_ID}">挑战他</button>`;
+    rows.push(`
+      <tr class="gk-row">
+        <td><span class="rank-medal gk">守门员</span></td>
+        <td><span class="ladder-nick">${escapeHtml(gk.nickname || 'Fable v2')}</span></td>
+        <td>${escapeHtml(gk.baseModel || '官方基准')}</td>
+        <td><span class="ladder-wl">${gk.wins || 0}/${gk.totalMatches || 0}</span></td>
+        <td style="text-align:right">${gkBtn}</td>
+      </tr>`);
+    $('ladderTbody').innerHTML = rows.join('');
+    $('ladderTbody').querySelectorAll('.btn-challenge').forEach(b => {
+      b.onclick = () => onLadderChallengeClick(b.dataset.target);
+    });
+  }
+
+  function onLadderChallengeClick(targetId) {
+    const d = ladder.data || {};
+    const me = d.me;
+    if (ladder.pollingJobId) {
+      toast('你有一场挑战正在进行中，请等待结算', true);
+      return;
+    }
+    if (targetId === GATEKEEPER_ID) {
+      openLadderModal({ id: GATEKEEPER_ID, nickname: d.gatekeeper?.nickname || 'Fable v2', kind: 'gatekeeper' });
+      return;
+    }
+    const t = (d.standings || []).find(s => s.playerId === targetId);
+    if (!t) return;
+    if (!me) {
+      toast('若你已在榜请先点右上角「口令找回身份」，新玩家请先挑战守门员 Fable v2', true);
+      return;
+    }
+    if (!me.ranked) {
+      toast('你尚未入榜，请先挑战守门员 Fable v2，胜场多于对方即可入榜', true);
+      return;
+    }
+    if (t.playerId === me.playerId) {
+      if (me.rank !== 1) return;
+      openLadderModal({ id: t.playerId, nickname: t.nickname, kind: 'self' });
+      return;
+    }
+    if (t.rank >= me.rank) {
+      toast('只能向上挑战排名比你高的选手', true);
+      return;
+    }
+    openLadderModal({ id: t.playerId, nickname: t.nickname, rank: t.rank, kind: 'rank' });
+  }
+
+  function setLadderAuthMode(mode) {
+    ladder.authMode = mode;
+    document.querySelectorAll('[data-auth-mode]').forEach(b => b.classList.toggle('active', b.dataset.authMode === mode));
+    $('ladderNickWrap').classList.toggle('hidden', mode === 'recover');
+  }
+
+  function openLadderModal(target, authMode = 'register') {
+    ladder.target = target;
+    const loggedIn = Boolean(ladder.data?.me);
+    $('ladderModalError').classList.add('hidden');
+    $('ladderAuthFields').classList.toggle('hidden', loggedIn);
+    setLadderAuthMode(loggedIn ? 'register' : authMode);
+
+    const loginOnly = !target;
+    $('ladderDropZone').classList.toggle('hidden', loginOnly);
+    $('ladderBaseModel').closest('label').classList.toggle('hidden', loginOnly);
+    $('ladderCustomModelWrap').classList.toggle('hidden', loginOnly || $('ladderBaseModel').value !== 'Custom');
+    document.querySelector('.ladder-auth-tabs').classList.toggle('hidden', loginOnly);
+
+    if (loginOnly) {
+      $('ladderModalTitle').textContent = '口令找回天梯身份';
+      $('ladderModalTarget').textContent = '输入当初注册专属昵称时使用的口令，即可在本设备恢复身份。';
+      $('btnLadderSubmit').textContent = '验证身份';
+    } else {
+      const rules = ladder.data?.rules || {};
+      const games = `${rules.maxGames || 10} 局（先胜 ${rules.earlyStopWins || 6} 局即结束）`;
+      if (target.kind === 'gatekeeper') {
+        $('ladderModalTitle').textContent = '闯关入榜';
+        $('ladderModalTarget').textContent = `对手：守门员 · ${target.nickname} · ${games}，胜场多于对方即入榜。`;
+      } else if (target.kind === 'self') {
+        $('ladderModalTitle').textContent = '更新守擂代码';
+        $('ladderModalTarget').textContent = `新代码 vs 你当前的守擂代码 · ${games}，新代码胜场更多才会替换。`;
+      } else {
+        $('ladderModalTitle').textContent = `挑战第 ${target.rank} 名`;
+        $('ladderModalTarget').textContent = `对手：${target.nickname} · ${games}，获胜即顶替其名次并更新你的守擂代码。`;
+      }
+      $('btnLadderSubmit').textContent = '提交代码并开始挑战';
+      if (ladder.data?.me?.baseModel) {
+        const sel = $('ladderBaseModel');
+        const bm = ladder.data.me.baseModel;
+        if ([...sel.options].some(o => o.value === bm)) {
+          sel.value = bm;
+        } else {
+          sel.value = 'Custom';
+          $('ladderCustomModel').value = bm;
+          $('ladderCustomModelWrap').classList.remove('hidden');
+        }
+      }
+    }
+    ladder.fileCode = '';
+    ladder.fileName = '';
+    $('ladderFileInput').value = '';
+    $('ladderFileLabel').textContent = '点击选择或拖拽单文件 .js 坦克代码';
+    $('ladderModal').classList.remove('hidden');
+  }
+
+  function closeLadderModal() {
+    $('ladderModal').classList.add('hidden');
+  }
+
+  async function onLadderFile(file) {
+    if (!file) return;
+    if (file.size > 256 * 1024) {
+      toast('代码文件不能超过 256 KB', true);
+      return;
+    }
+    ladder.fileCode = await file.text();
+    ladder.fileName = file.name;
+    $('ladderFileLabel').textContent = `已选择：${file.name}（${(file.size / 1024).toFixed(1)} KB）`;
+  }
+
+  async function submitLadderModal() {
+    if (ladder.submitting) return;
+    const errEl = $('ladderModalError');
+    errEl.classList.add('hidden');
+    const showErr = msg => { errEl.textContent = msg; errEl.classList.remove('hidden'); };
+    const loggedIn = Boolean(ladder.data?.me);
+    const passcode = $('ladderPasscode').value.trim();
+    const nickname = $('ladderNickname').value.trim();
+    const baseModel = $('ladderBaseModel').value === 'Custom'
+      ? ($('ladderCustomModel').value.trim() || 'Custom')
+      : $('ladderBaseModel').value;
+    const btn = $('btnLadderSubmit');
+
+    ladder.submitting = true;
+    btn.disabled = true;
+    try {
+      if (ladder.target && !ladder.fileCode) throw new Error('请先选择 .js 坦克代码文件');
+      // Recover identity first (login-only, or recover tab before challenging)
+      if (!loggedIn && ladder.authMode === 'recover') {
+        if (!passcode) throw new Error('请输入口令');
+        const res = await api('/api/ladder/auth', {
+          method: 'POST',
+          body: JSON.stringify({ passcode, mode: 'recover' }),
+        });
+        ladderSaveToken(res.authToken);
+        ladder.data = res.ladder;
+        $('ladderPasscode').value = '';
+        toast(`欢迎回来，${res.me.nickname}`);
+        if (!ladder.target) {
+          closeLadderModal();
+          loadLadder();
+          return;
+        }
+      }
+      if (!ladder.target) return;
+      if (!ladder.authToken) {
+        if (ladder.requirePasscode && !passcode) throw new Error('请输入口令');
+        if (nickname.length < 2) throw new Error('请填写 2–18 个字符的专属昵称');
+      }
+      btn.textContent = '3 秒沙盒体检中...';
+      const res = await api('/api/ladder/challenge', {
+        method: 'POST',
+        body: JSON.stringify({
+          authToken: ladder.authToken || undefined,
+          passcode: ladder.authToken ? undefined : passcode,
+          nickname: ladder.authToken ? undefined : nickname,
+          baseModel,
+          targetId: ladder.target.id,
+          code: ladder.fileCode,
+        }),
+      });
+      if (res.authToken) ladderSaveToken(res.authToken);
+      $('ladderPasscode').value = '';
+      if (res.issuedPasscode) {
+        toast(`已为你生成找回口令：${res.issuedPasscode}（请妥善保存）`);
+      } else {
+        toast('代码体检通过，挑战开始！');
+      }
+      closeLadderModal();
+      startLadderPolling(res.jobId, res.job);
+      loadLadder();
+    } catch (err) {
+      showErr(err.message);
+    } finally {
+      ladder.submitting = false;
+      btn.disabled = false;
+      if (ladder.target) btn.textContent = '提交代码并开始挑战';
+    }
+  }
+
+  function stopLadderPolling() {
+    clearTimeout(ladder.pollTimer);
+    ladder.pollTimer = null;
+    ladder.pollingJobId = '';
+  }
+
+  function startLadderPolling(jobId, initialJob = null) {
+    stopLadderPolling();
+    ladder.pollingJobId = jobId;
+    if (initialJob) renderLadderJob(initialJob);
+    const tick = async () => {
+      if (ladder.pollingJobId !== jobId) return;
+      try {
+        const job = await api(`/api/ladder/jobs/${jobId}`);
+        renderLadderJob(job);
+        if (job.status === 'done' || job.status === 'error') {
+          ladder.pollingJobId = '';
+          if (job.status === 'done') {
+            const won = job.succeeded;
+            let msg = `挑战结束 ${job.challengerWins} : ${job.defenderWins}`;
+            if (job.challengeType === 'gatekeeper') msg += won ? ' · 成功入榜！' : ' · 未能击败守门员';
+            else if (job.challengeType === 'self_upgrade') msg += won ? ' · 守擂代码已更新' : ' · 新代码未胜出，保留原守擂代码';
+            else msg += won ? ` · 攻擂成功，升至第 ${job.rankAfter} 名！` : ' · 攻擂失败，名次不变';
+            toast(msg, !won);
+            await loadLadder();
+            loadLadderRecord(true);
+          } else {
+            toast(`挑战异常中止：${job.error || '未知错误'}`, true);
+            loadLadder();
+          }
+          return;
+        }
+      } catch (err) {
+        if (/不存在|过期/.test(err.message)) {
+          stopLadderPolling();
+          $('ladderJobCard').classList.add('hidden');
+          return;
+        }
+      }
+      ladder.pollTimer = setTimeout(tick, 1500);
+    };
+    ladder.pollTimer = setTimeout(tick, 900);
+  }
+
+  function renderLadderJob(job) {
+    const card = $('ladderJobCard');
+    card.classList.remove('hidden');
+    const rules = ladder.data?.rules || {};
+    const maxGames = job.maxGames || rules.maxGames || 10;
+    const perGameSec = (rules.maxGameSec || 45) + (rules.overtimeMaxSec || 20);
+    const played = (job.gamesSummary || []).length;
+    let pct;
+    let badge;
+    if (job.status === 'queued') {
+      pct = 1;
+      badge = job.queuePosition > 1 ? `排队第 ${job.queuePosition} 位` : '即将开始';
+    } else if (job.status === 'running') {
+      const cur = Math.min(0.95, (Number(job.currentSimSec) || 0) / perGameSec);
+      pct = Math.min(99, Math.max(2, Math.round(((played + cur) / maxGames) * 100)));
+      badge = `第 ${job.currentGameNo}/${maxGames} 局 · 第 ${job.currentPairNo} 组${job.currentSwapped ? '换边' : ''}`;
+    } else if (job.status === 'done') {
+      pct = 100;
+      badge = job.succeeded ? '挑战成功' : '挑战失败';
+    } else {
+      pct = 100;
+      badge = '异常中止';
+    }
+    $('ladderJobTitle').textContent = job.status === 'done' || job.status === 'error' ? '挑战已结束' : '挑战进行中';
+    $('ladderJobBadge').textContent = badge;
+    $('ladderJobPct').textContent = `${pct}%`;
+    $('ladderJobFill').style.width = `${pct}%`;
+    $('ladderJobVs').innerHTML = `
+      <div class="vs-side c"><div class="vs-name">${escapeHtml(job.challengerNickname)}</div><div class="vs-score">${job.challengerWins}</div></div>
+      <div class="vs-mid">VS${job.draws ? `<div class="muted small">平 ${job.draws}</div>` : ''}</div>
+      <div class="vs-side d"><div class="vs-name">${escapeHtml(job.defenderDisplayTank || job.defenderNickname)}</div><div class="vs-score">${job.defenderWins}</div></div>`;
+    const dots = [];
+    for (let i = 1; i <= maxGames; i++) {
+      const g = (job.gamesSummary || []).find(x => x.gameNo === i);
+      let cls = '';
+      let txt = i;
+      if (g) {
+        cls = g.winnerSide === 'challenger' ? 'win' : g.winnerSide === 'defender' ? 'lose' : 'draw';
+        txt = g.winnerSide === 'challenger' ? '胜' : g.winnerSide === 'defender' ? '负' : '平';
+      } else if (job.status === 'running' && i === job.currentGameNo) {
+        cls = 'live';
+      }
+      dots.push(`<span class="ladder-dot ${cls}" title="第 ${i} 局">${txt}</span>`);
+    }
+    $('ladderJobDots').innerHTML = dots.join('');
+  }
+
+  async function loadLadderRecord(force) {
+    const meta = ladder.data?.me?.latestChallengeMeta;
+    if (!meta || !ladder.authToken) return;
+    if (!force && ladder.record && ladder.record.challengeId === meta.challengeId) {
+      renderLadderRecord();
+      return;
+    }
+    if (ladder.recordLoading) return;
+    ladder.recordLoading = true;
+    try {
+      let rec = await idbGet(meta.challengeId);
+      if (!rec) {
+        $('ladderRecordBadge').textContent = '加载中...';
+        const res = await fetch(`/api/ladder/record?token=${encodeURIComponent(ladder.authToken)}`);
+        if (!res.ok) throw new Error('挑战记录加载失败');
+        rec = await res.json();
+        if (rec?.challengeId) idbPutLatest(rec.challengeId, rec);
+      }
+      ladder.record = rec;
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      ladder.recordLoading = false;
+      renderLadderRecord();
+    }
+  }
+
+  function renderLadderRecord() {
+    const body = $('ladderRecordBody');
+    const badge = $('ladderRecordBadge');
+    const rec = ladder.record;
+    if (!rec) {
+      badge.textContent = '暂无';
+      body.innerHTML = '<p class="muted small">完成一次挑战后，本次挑战的全部对局回放会保存在这里（每人仅保留最近一次挑战）。</p>';
+      return;
+    }
+    const typeLabel = rec.challengeType === 'gatekeeper' ? '闯关守门员' : rec.challengeType === 'self_upgrade' ? '更新守擂' : '攻擂';
+    badge.textContent = `${rec.totalPlayed} 局 · 已存本机`;
+    const resultTxt = rec.succeeded
+      ? `<span class="ok">胜出</span>`
+      : `<span class="bad">未胜出</span>`;
+    let rankTxt = '';
+    if (rec.challengeType === 'gatekeeper' && rec.succeeded) rankTxt = ` · 入榜第 ${rec.rankAfter} 名`;
+    else if (rec.challengeType === 'rank_up' && rec.succeeded) rankTxt = ` · 第 ${rec.rankBefore} → ${rec.rankAfter} 名`;
+    const when = new Date(rec.finishedAt).toLocaleString();
+    const gameRows = (rec.games || []).map(g => {
+      const res = g.winnerSide === 'challenger' ? '<span class="ok">胜</span>' : g.winnerSide === 'defender' ? '<span class="bad">负</span>' : '平';
+      return `
+        <tr>
+          <td>第 ${g.gameNo} 局</td>
+          <td class="muted">第 ${g.pairNo} 组${g.swapped ? ' · 换边' : ''}</td>
+          <td>${res}</td>
+          <td>${g.durationSec}s${g.overtime ? ' ⚡' : ''}</td>
+          <td style="text-align:right;white-space:nowrap">
+            <button type="button" class="btn-xs lr-play" data-g="${g.gameNo}">▶</button>
+            <button type="button" class="btn-xs lr-video" data-g="${g.gameNo}" title="本地录制视频">🎥</button>
+          </td>
+        </tr>`;
+    }).join('');
+    body.innerHTML = `
+      <div class="ladder-record-sum">
+        <div><strong>${typeLabel}</strong> · ${escapeHtml(rec.challengerNickname)} vs ${escapeHtml(rec.defenderDisplayTank || rec.defenderNickname)}</div>
+        <div>比分 <strong>${rec.challengerWins} : ${rec.defenderWins}</strong>${rec.draws ? `（平 ${rec.draws}）` : ''} · ${resultTxt}${rankTxt}${rec.earlyStopped ? ' · 提前结束' : ''}</div>
+        <div class="muted small">${when}</div>
+      </div>
+      <div class="archive-actions">
+        <button type="button" id="btnLrHtml" class="btn-primary btn-sm">🎬 下载全部回放 (.html)</button>
+        <button type="button" id="btnLrJson" class="btn-accent btn-sm">📦 帧数据 (.json)</button>
+        <button type="button" id="btnLrMd" class="btn-xs">📄 诊断报告 (.md)</button>
+        <button type="button" id="btnLrCopy" class="btn-xs">📋 复制 AI 迭代 Prompt</button>
+      </div>
+      <div class="table-wrap">
+        <table class="score-table ladder-games-table"><tbody>${gameRows}</tbody></table>
+      </div>`;
+    body.querySelectorAll('.lr-play').forEach(b => { b.onclick = () => playLadderGame(Number(b.dataset.g)); });
+    body.querySelectorAll('.lr-video').forEach(b => {
+      b.onclick = () => {
+        const g = (rec.games || []).find(x => x.gameNo === Number(b.dataset.g));
+        if (g) startGameVideoExport(g.pack, { isLadder: true });
+      };
+    });
+    const fileTag = `ladder_${String(rec.challengerNickname).replace(/[^\w\-\u4e00-\u9fa5]+/g, '_')}_${String(rec.challengeId).slice(-6)}`;
+    $('btnLrHtml').onclick = () => exportLadderHtml(rec, fileTag);
+    $('btnLrJson').onclick = () => {
+      triggerLocalDownload(`${fileTag}.json`, JSON.stringify(rec));
+      toast('已下载帧数据（本地生成，0 额外流量）');
+    };
+    $('btnLrMd').onclick = () => {
+      if (!rec.diagnosticMarkdown) return toast('本次挑战暂无诊断报告', true);
+      triggerLocalDownload(`${fileTag}_diag.md`, rec.diagnosticMarkdown, 'text/markdown;charset=utf-8');
+    };
+    $('btnLrCopy').onclick = () => {
+      if (!rec.diagnosticMarkdown) return toast('本次挑战暂无诊断报告', true);
+      copyText(rec.diagnosticMarkdown).then(() => toast('已复制诊断报告与 AI 迭代 Prompt'), err => toast(err.message, true));
+    };
+  }
+
+  function playLadderGame(gameNo) {
+    const rec = ladder.record;
+    const g = rec?.games?.find(x => x.gameNo === gameNo);
+    if (!g?.pack) return toast('该局回放不存在', true);
+    state.localPackCache.set(`L:${gameNo}`, g.pack);
+    startReplay('L', gameNo);
+  }
+
+  async function exportLadderHtml(rec, fileTag) {
+    const exporter = window.ArenaReplayExporter;
+    if (!exporter?.buildStandaloneReplayHtml) return toast('离线回放打包模块未加载', true);
+    try {
+      const { rendererSource, exporterSource } = await loadLocalAssetSources();
+      const sums = { 1: { kills: 0, deaths: 0, suicides: 0, wins: 0 }, 2: { kills: 0, deaths: 0, suicides: 0, wins: 0 } };
+      for (const g of rec.games || []) {
+        for (const s of g.standings || []) {
+          const a = sums[s.seatId];
+          if (!a) continue;
+          a.kills += s.kills || 0;
+          a.deaths += s.deaths || 0;
+          a.suicides += s.suicides || 0;
+          if (s.won) a.wins += 1;
+        }
+      }
+      const mkRow = (seatId, nick, tank, bm, wins) => ({
+        seatId, overallRank: 0, nickname: nick, tankName: tank, baseModel: bm, version: 1,
+        totalScore: wins, roundScores: { 1: wins },
+        kills: sums[seatId].kills, deaths: sums[seatId].deaths, suicides: sums[seatId].suicides,
+        wins: sums[seatId].wins, avgMs: '-',
+      });
+      const standings = [
+        mkRow(1, rec.challengerNickname, rec.challengerNickname, rec.challengerBaseModel, rec.challengerWins),
+        mkRow(2, rec.defenderNickname, rec.defenderDisplayTank || rec.defenderNickname, rec.defenderBaseModel, rec.defenderWins),
+      ].sort((a, b) => b.totalScore - a.totalScore);
+      standings.forEach((s, i) => { s.overallRank = i + 1; });
+      const html = exporter.buildStandaloneReplayHtml({
+        roomMeta: { code: 'LADDER' },
+        standings,
+        completedRounds: [{ roundNo: 1, weight: 1, games: rec.games.map(({ pack, ...rest }) => rest) }],
+        honors: [],
+        replays: rec.games.map(g => ({ roundNo: 1, gameNo: g.gameNo, pack: g.pack })),
+        title: `天梯赛 · ${rec.challengerNickname} vs ${rec.defenderDisplayTank || rec.defenderNickname} · ${rec.challengerWins}:${rec.defenderWins}`,
+        rendererSource,
+        exporterSource,
+      });
+      triggerLocalDownload(`${fileTag}_replay.html`, html, 'text/html;charset=utf-8');
+      toast(`已下载全部 ${rec.games.length} 局回放（双击即可离线播放）`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  // Portal & ladder bindings
+  $('btnPortalMulti').onclick = () => showView('viewEntry');
+  $('btnPortalLadder').onclick = () => openLadderView();
+  document.querySelectorAll('.btn-back-portal').forEach(b => { b.onclick = () => showView('viewPortal'); });
+  $('btnLadderRefresh').onclick = () => loadLadder();
+  $('btnLadderSubmit').onclick = () => submitLadderModal();
+  document.querySelectorAll('[data-close="ladderModal"]').forEach(el => { el.onclick = () => closeLadderModal(); });
+  document.querySelectorAll('[data-auth-mode]').forEach(b => { b.onclick = () => setLadderAuthMode(b.dataset.authMode); });
+  $('ladderBaseModel').onchange = () => {
+    $('ladderCustomModelWrap').classList.toggle('hidden', $('ladderBaseModel').value !== 'Custom');
+  };
+  $('ladderFileInput').onchange = e => onLadderFile(e.target.files[0]);
+  {
+    const ldz = $('ladderDropZone');
+    ldz.ondragover = e => { e.preventDefault(); ldz.classList.add('dragover'); };
+    ldz.ondragleave = () => ldz.classList.remove('dragover');
+    ldz.ondrop = e => {
+      e.preventDefault();
+      ldz.classList.remove('dragover');
+      if (e.dataTransfer.files?.length) onLadderFile(e.dataTransfer.files[0]);
+    };
+  }
+
   // Load server public config (optional passcode prompt & admin contact hint)
   api('/api/config').then(cfg => {
+    ladder.requirePasscode = Boolean(cfg.requirePasscode);
+    if (!ladder.requirePasscode && $('ladderPasscode')) {
+      $('ladderPasscode').placeholder = '留空将自动为你生成找回口令（也可自填口令）';
+    }
+    if (cfg.passcodeHint && $('ladderPassHintRow')) {
+      $('ladderPassHintText').textContent = cfg.passcodeHint;
+      $('ladderPassHintRow').classList.remove('hidden');
+    }
+    if (cfg.contactId && $('btnLadderCopyContact')) {
+      const lb = $('btnLadderCopyContact');
+      lb.classList.remove('hidden');
+      lb.onclick = ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        copyText(cfg.contactId).then(
+          () => toast(`已复制管理员抖音号：${cfg.contactId}`),
+          err => toast(err.message, true)
+        );
+      };
+    }
     if (cfg.requirePasscode) $('passcodeWrap').classList.remove('hidden');
     if (cfg.passcodeHint && $('passcodeHintRow') && $('passcodeHintText')) {
       $('passcodeHintText').textContent = cfg.passcodeHint;
@@ -2938,9 +3573,14 @@
     }
   }).catch(() => {});
 
-  // Auto-fill ?room=CODE
-  const qRoom = new URLSearchParams(location.search).get('room');
+  // Auto-fill ?room=CODE or open ?view=ladder
+  const qs = new URLSearchParams(location.search);
+  const qRoom = qs.get('room');
+  const qView = qs.get('view');
   if (qRoom) {
     $('joinCode').value = qRoom.toUpperCase();
+    showView('viewEntry');
+  } else if (qView === 'ladder') {
+    openLadderView();
   }
 })();

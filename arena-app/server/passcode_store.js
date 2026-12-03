@@ -16,6 +16,10 @@ function generatePasscode(prefix = 'TANK') {
   return `${String(prefix || 'TANK').trim().toUpperCase()}-${chars.slice(0, 4)}-${chars.slice(4, 8)}`;
 }
 
+function normalizeScope(scope) {
+  return scope === 'ladder' ? 'ladder' : 'room';
+}
+
 function emptyStore() {
   return { mode: 'one-time', active: [], used: [] };
 }
@@ -31,6 +35,7 @@ function loadStoreFile(filePath) {
           .filter(x => x && typeof x.code === 'string' && x.code.trim())
           .map(x => ({
             code: normalizeCode(x.code),
+            scope: normalizeScope(x.scope),
             createdAt: x.createdAt || null,
             note: x.note ? String(x.note) : '',
           }))
@@ -67,17 +72,29 @@ function createPasscodeStore(opts = {}) {
   const staticPasscode = String(opts.passcode ?? process.env.ARENA_PASSCODE ?? '').trim();
 
   if (passcodeFile) {
+    const inspectScope = (input, requiredScope) => {
+      const norm = normalizeCode(input);
+      if (!norm) return { ok: false, reason: 'missing' };
+      const store = loadStoreFile(passcodeFile);
+      const entry = store.active.find(x => x.code === norm);
+      if (!entry) return { ok: false, reason: 'not_found' };
+      const entryScope = normalizeScope(entry.scope);
+      if (requiredScope && entryScope !== normalizeScope(requiredScope)) {
+        return { ok: false, reason: 'wrong_scope', actualScope: entryScope };
+      }
+      return { ok: true, scope: entryScope };
+    };
     return {
       mode: 'file-one-time',
       filePath: passcodeFile,
       isEnabled() {
         return true;
       },
-      peekValid(input) {
-        const norm = normalizeCode(input);
-        if (!norm) return false;
-        const store = loadStoreFile(passcodeFile);
-        return store.active.some(x => x.code === norm);
+      inspect(input, requiredScope = null) {
+        return inspectScope(input, requiredScope);
+      },
+      peekValid(input, requiredScope = null) {
+        return inspectScope(input, requiredScope).ok;
       },
       consume(input, meta = {}) {
         const norm = normalizeCode(input);
@@ -85,9 +102,15 @@ function createPasscodeStore(opts = {}) {
         const store = loadStoreFile(passcodeFile);
         const idx = store.active.findIndex(x => x.code === norm);
         if (idx === -1) return false;
-        const [entry] = store.active.splice(idx, 1);
+        const entry = store.active[idx];
+        const entryScope = normalizeScope(entry.scope);
+        if (meta.scope && entryScope !== normalizeScope(meta.scope)) {
+          return false;
+        }
+        store.active.splice(idx, 1);
         store.used.push({
           code: norm,
+          scope: entryScope,
           usedAt: new Date().toISOString(),
           roomCode: String(meta.roomCode || ''),
           host: String(meta.host || ''),
@@ -109,19 +132,36 @@ function createPasscodeStore(opts = {}) {
         .map(normalizeCode)
         .filter(Boolean)
     );
+    const inferEnvScope = norm => {
+      if (norm.startsWith('RANK-') || norm.startsWith('LADDER-')) return 'ladder';
+      if (norm.startsWith('TANK-')) return 'room';
+      return null; // arbitrary custom test codes work anywhere
+    };
+    const inspectEnv = (input, requiredScope) => {
+      const norm = normalizeCode(input);
+      if (!norm || !memoryCodes.has(norm)) return { ok: false, reason: 'not_found' };
+      const sc = inferEnvScope(norm);
+      if (requiredScope && sc && sc !== normalizeScope(requiredScope)) {
+        return { ok: false, reason: 'wrong_scope', actualScope: sc };
+      }
+      return { ok: true, scope: sc || normalizeScope(requiredScope) };
+    };
     return {
       mode: 'env-one-time',
       filePath: null,
       isEnabled() {
         return true;
       },
-      peekValid(input) {
-        const norm = normalizeCode(input);
-        return !!norm && memoryCodes.has(norm);
+      inspect(input, requiredScope = null) {
+        return inspectEnv(input, requiredScope);
       },
-      consume(input) {
+      peekValid(input, requiredScope = null) {
+        return inspectEnv(input, requiredScope).ok;
+      },
+      consume(input, meta = {}) {
         const norm = normalizeCode(input);
-        if (!norm || !memoryCodes.has(norm)) return false;
+        const chk = inspectEnv(norm, meta.scope || null);
+        if (!chk.ok) return false;
         memoryCodes.delete(norm);
         return true;
       },
@@ -134,6 +174,9 @@ function createPasscodeStore(opts = {}) {
     isEnabled() {
       return false;
     },
+    inspect() {
+      return { ok: true };
+    },
     peekValid() {
       return true;
     },
@@ -145,6 +188,7 @@ function createPasscodeStore(opts = {}) {
 
 module.exports = {
   normalizeCode,
+  normalizeScope,
   generatePasscode,
   loadStoreFile,
   saveStoreFile,

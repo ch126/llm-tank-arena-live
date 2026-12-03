@@ -31,10 +31,36 @@
   </header>
 
   <main class="container">
-    <!-- VIEW 1: ENTRY -->
-    <section id="viewEntry" class="view">
+    <!-- VIEW 0: PORTAL (dual entry) -->
+    <section id="viewPortal" class="view">
+      <div class="portal-grid">
+        <button type="button" id="btnPortalMulti" class="portal-card portal-multi">
+          <span class="portal-icon">⚔️</span>
+          <span class="portal-title">多人混战赛</span>
+        </button>
+        <button type="button" id="btnPortalLadder" class="portal-card portal-ladder">
+          <span class="portal-icon">🏆</span>
+          <span class="portal-title">天梯赛</span>
+        </button>
+      </div>
+      <div class="practice-banner card">
+        <div class="practice-banner-info">
+          <span class="practice-pill">🎯 100% 浏览器本地运行 · 0 服务器算力</span>
+          <h3>单机离线练习场 · 赛前自检与 11 位官方 AI 实战</h3>
+          <p class="muted small">内置全部 11 位原作者 AI（含最新 <code>fablev2</code>）、4 份规范文档与 3 秒沙盒自检器，调试顺手后再进公网正式开战。</p>
+        </div>
+        <div class="practice-banner-actions">
+          <a class="btn-primary btn-sm" href="/practice" target="_blank" rel="noopener noreferrer">⚡ 在线打开练习场</a>
+          <a class="btn-accent btn-sm" href="/practice/download" download="tank_practice_offline.html">📥 下载单文件 (.html)</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 1: ENTRY (多人混战赛) -->
+    <section id="viewEntry" class="view hidden">
+      <div class="view-back-row"><button type="button" class="btn-xs btn-back-portal">← 返回首页</button></div>
       <div class="hero">
-        <h1>让你的迭代算法，在 4 轮实时对抗中真刀真枪分高下</h1>
+        <h1>多人混战赛</h1>
         <p>单文件纯 JS · 隔离算力沙盒 · 4 轮 × 10 局 · 120 秒单局封顶 · 最长 60 分钟轮间定向进化</p>
       </div>
       <div class="entry-grid">
@@ -43,7 +69,7 @@
           <label>你的昵称
             <input id="createNickname" type="text" maxlength="18" placeholder="例如：导演 / Alice" />
           </label>
-          <label id="passcodeWrap" class="hidden">一次性建房口令（用完即销毁，一码一房）
+          <label id="passcodeWrap" class="hidden">一次性建房口令（TANK- 开头，用完即销毁，与天梯口令不通用）
             <input id="createPasscode" type="password" maxlength="40" placeholder="输入管理员发放的一次性口令" />
             <div id="passcodeHintRow" class="passcode-hint hidden">
               <span id="passcodeHintText"></span>
@@ -102,15 +128,56 @@
           <button id="btnJoinRoom" class="btn-accent full">进入房间</button>
         </div>
       </div>
-      <div class="practice-banner card">
-        <div class="practice-banner-info">
-          <span class="practice-pill">🎯 100% 浏览器本地运行 · 0 服务器算力</span>
-          <h3>单机离线练习场 · 赛前自检与 11 位官方 AI 实战</h3>
-          <p class="muted small">内置全部 11 位原作者 AI（含最新 <code>fablev2</code>）、4 份规范文档与 3 秒沙盒自检器，调试顺手后再进公网正式开战。</p>
+    </section>
+
+    <!-- VIEW 1b: LADDER (天梯赛) -->
+    <section id="viewLadder" class="view hidden">
+      <div class="view-back-row"><button type="button" class="btn-xs btn-back-portal">← 返回首页</button></div>
+      <div class="ladder-head card">
+        <div>
+          <h2 class="ladder-title">🏆 天梯赛</h2>
+          <div id="ladderRulePills" class="lobby-meta-pills"></div>
         </div>
-        <div class="practice-banner-actions">
-          <a class="btn-primary btn-sm" href="/practice" target="_blank" rel="noopener noreferrer">⚡ 在线打开练习场</a>
-          <a class="btn-accent btn-sm" href="/practice/download" download="tank_practice_offline.html">📥 下载单文件 (.html)</a>
+        <div id="ladderIdentityBox" class="ladder-identity"></div>
+      </div>
+
+      <div class="ladder-grid">
+        <div class="card ladder-board-card">
+          <div class="section-head">
+            <h3>天梯榜单</h3>
+            <button type="button" id="btnLadderRefresh" class="btn-xs">↻ 刷新</button>
+          </div>
+          <div class="table-wrap">
+            <table class="score-table ladder-table">
+              <thead>
+                <tr><th>名次</th><th>专属昵称</th><th>基座模型</th><th>胜场/总场数</th><th></th></tr>
+              </thead>
+              <tbody id="ladderTbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="ladder-side">
+          <div id="ladderJobCard" class="card hidden">
+            <div class="section-head">
+              <h3 id="ladderJobTitle">挑战进行中</h3>
+              <span id="ladderJobBadge" class="badge">排队中</span>
+            </div>
+            <div id="ladderJobVs" class="ladder-vs"></div>
+            <div class="loading-progress-dock ladder-job-dock">
+              <div class="loading-progress-track"><div id="ladderJobFill" class="loading-progress-fill" style="width:3%"></div></div>
+              <strong id="ladderJobPct" class="loading-percent">0%</strong>
+            </div>
+            <div id="ladderJobDots" class="ladder-dots"></div>
+          </div>
+
+          <div class="card">
+            <div class="section-head">
+              <h3>最近一次挑战记录</h3>
+              <span id="ladderRecordBadge" class="badge">暂无</span>
+            </div>
+            <div id="ladderRecordBody" class="ladder-record-body"><p class="muted small">完成一次挑战后，本次挑战的全部对局回放会保存在这里（每人仅保留最近一次挑战）。</p></div>
+          </div>
         </div>
       </div>
     </section>
@@ -438,6 +505,62 @@
         <span class="muted small">录制期间请保持本标签页在前台，完成后自动下载</span>
         <button id="btnCancelVideoExport" type="button" class="btn-xs danger">取消录制</button>
       </div>
+    </div>
+  </div>
+
+  <!-- LADDER CHALLENGE MODAL -->
+  <div id="ladderModal" class="modal hidden">
+    <div class="modal-backdrop" data-close="ladderModal"></div>
+    <div class="modal-card card ladder-modal-card">
+      <div class="modal-head">
+        <h3 id="ladderModalTitle">发起挑战</h3>
+        <button type="button" class="btn-xs" data-close="ladderModal">关闭</button>
+      </div>
+      <div id="ladderModalTarget" class="ladder-modal-target"></div>
+
+      <div id="ladderAuthFields">
+        <div class="ladder-auth-tabs">
+          <button type="button" class="btn-xs active" data-auth-mode="register">首次参赛</button>
+          <button type="button" class="btn-xs" data-auth-mode="recover">已有昵称 · 口令找回</button>
+        </div>
+        <label>天梯专用口令（RANK- 开头，一码一号，与建房口令不通用）
+          <input id="ladderPasscode" type="password" maxlength="40" placeholder="输入管理员发放的天梯专用口令" autocomplete="off" />
+          <div id="ladderPassHintRow" class="passcode-hint hidden">
+            <span id="ladderPassHintText"></span>
+            <button type="button" id="btnLadderCopyContact" class="btn-xs hidden">复制抖音号</button>
+          </div>
+        </label>
+        <label id="ladderNickWrap">专属昵称（同时作为坦克名，注册后与口令永久绑定）
+          <input id="ladderNickname" type="text" maxlength="18" placeholder="2–18 个字符，全服唯一" />
+        </label>
+      </div>
+
+      <label>基座模型
+        <select id="ladderBaseModel">
+          <option value="Claude">Claude</option>
+          <option value="GPT">GPT</option>
+          <option value="Gemini">Gemini</option>
+          <option value="DeepSeek">DeepSeek</option>
+          <option value="豆包 Doubao">豆包 Doubao</option>
+          <option value="Qwen">Qwen</option>
+          <option value="Grok">Grok</option>
+          <option value="Custom">其他 / 自定义</option>
+        </select>
+      </label>
+      <label id="ladderCustomModelWrap" class="hidden">自定义模型名称
+        <input id="ladderCustomModel" type="text" maxlength="24" placeholder="例如：Kimi k2" />
+      </label>
+
+      <div id="ladderDropZone" class="drop-zone">
+        <label class="drop-zone-inner" for="ladderFileInput">
+          <div class="drop-icon">⬆</div>
+          <strong id="ladderFileLabel">点击选择或拖拽单文件 .js 坦克代码</strong>
+          <span class="muted small">提交后先过 3 秒迷宫体检，再进行 1v1 对决</span>
+        </label>
+        <input id="ladderFileInput" class="sr-file-input" type="file" accept=".js,.mjs,.txt" />
+      </div>
+      <div id="ladderModalError" class="form-error hidden" role="alert"></div>
+      <button type="button" id="btnLadderSubmit" class="btn-primary full">开始挑战</button>
     </div>
   </div>
 

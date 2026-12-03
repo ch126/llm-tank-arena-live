@@ -21,7 +21,7 @@ const MAX_ROOM_SEATS = 32;
 const PACKED_WEAPONS = ['Default', 'Laser', 'FragBomb', 'GatlingGun', 'HomingMissile', 'DeathRay', 'Mines', 'RCMissile', 'WallBreaker', 'Tribullet'];
 const WEAPON_INDEX = Object.fromEntries(PACKED_WEAPONS.map((w, i) => [w, i]));
 
-function packGameForClient(header, gameResult) {
+function packGameForClient(header, gameResult, fps = 30) {
   const seats = (header.players || []).map(p => p.seatId);
   const packedFrames = (gameResult.frames || []).map(f => {
     const tMap = new Map((f.tanks || []).map(t => [t.seatId, t]));
@@ -65,7 +65,7 @@ function packGameForClient(header, gameResult) {
 
   return {
     format: 'packed_v1',
-    fps: 30,
+    fps,
     header,
     seats,
     weapons: PACKED_WEAPONS,
@@ -1544,6 +1544,13 @@ class RoomManager {
     }
   }
 
+  hasActiveRunningRoom() {
+    for (const room of this.rooms.values()) {
+      if (room && room.phase === 'ROUND_RUNNING') return true;
+    }
+    return false;
+  }
+
   broadcastEvent(room, msg) {
     this._touchRoom(room);
     const set = this.sockets.get(room.code);
@@ -1557,4 +1564,4 @@ class RoomManager {
   }
 }
 
-module.exports = { RoomManager, MAX_ROOM_SEATS };
+module.exports = { RoomManager, MAX_ROOM_SEATS, packGameForClient };

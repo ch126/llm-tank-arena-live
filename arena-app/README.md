@@ -7,24 +7,26 @@
 ```text
 arena-app/
 ├── server/
-│   ├── index.js           # HTTP + WS 服务器（/practice 预 gzip 强缓存路由、index.html no-store、环境口令提示）
+│   ├── index.js           # HTTP + WS 服务器（/practice 强缓存路由、index.html no-store、房间与天梯全接口）
 │   ├── room_manager.js    # 房间状态机、2–32 人校验与过期房 GC、持久 1↔2 Worker 滚动预推演池与 introPack
+│   ├── ladder_manager.js  # 1v1 阶梯天梯管理器（Fable v2 守门、向上攻擂、7×7 5 组换边 10 局、仅存最近一次 15fps 回放）
 │   ├── sim_engine.js      # 隔离物理引擎封装、自适应/房主选图、45s 骤死加时赛、危险度/擦弹/预死切片采样
 │   ├── sim_worker.js      # Worker Thread 执行单元（运行 preflight 与 runGame）
 │   ├── ai_sandbox.js      # Node vm 上下文隔离、静态安全扫描、DONT_CONTEXTIFY 加速、40 次超时熔断与继承
 │   ├── scoring.js         # 积分规则计算（存活/击杀/排名/自杀）、跨轮累计总榜 Δ 与诊断报告生成
-│   └── passcode_store.js  # 一次性建房口令存储与热更新校验
+│   └── passcode_store.js  # 一次性建房（TANK-*）与天梯（RANK-*）分域口令存储及热更新校验
 ├── public/
-│   ├── index.html         # 首页练兵横幅、三分栏迭代大厅、加载舞台、顶部 #xrayHudBar 与 GPL 署名/仓库页脚
+│   ├── index.html         # 首页双入口（多人混战赛/天梯赛）、天梯榜单/挑战弹窗、三分栏大厅、加载舞台与页脚署名
 │   ├── styles.css         # 黑金赛博 HUD 样式体系与 ≤768px / ≤520px 手机端自适应排版
 │   ├── arena_canvas.js    # 离屏静态迷宫缓存、60fps 插值、10 色高亮精灵、无遮挡 X-Ray 数据计算、加时赛红金渲染
 │   ├── replay_exporter.js # 零服务器流量独立 .html 回放页打包器 & 1280×720 .mp4/.webm 浏览器端录屏器
-│   └── app.js             # WS 同步、introPack 秒开、加载舞台/三分栏工作台与无后行断言全端兼容 JS
+│   └── app.js             # WS 同步、introPack 秒开、IndexedDB 天梯回放缓存、加载舞台与全端兼容 JS
 ├── docs/                  # 赛程规则、代码规范、引导手册、提示词模板及整理后的 Word 手册 (.docx)
 ├── offline/               # 单文件免联网离线练习与本地自检页面 (.html)
-├── scripts/               # 离线包构建脚本、Word 手册生成脚本、一次性口令命令行管理工具
+├── scripts/               # 离线包构建脚本、Word 手册生成脚本、分域口令命令行工具（passcode_ctl.js）
 └── test/
-    └── e2e_arena_test.js  # 8 套完整自动化测试（含真 AI 预检、加时赛、熔断、4 轮 HTTP+WS、离线包、导出器）
+    ├── e2e_arena_test.js    # 多人混战 8 套完整自动化测试（预检、加时赛、熔断、4 轮 HTTP+WS、离线包、导出器）
+    └── ladder_smoke_test.js # 天梯全链路测试（口令分域防窜用、守门员关卡、排名反超、第 1 名自我更新）
 ```
 
 ## 关键设计指标

@@ -3,6 +3,7 @@
 
 const {
   normalizeCode,
+  normalizeScope,
   generatePasscode,
   loadStoreFile,
   saveStoreFile,
@@ -14,10 +15,11 @@ function printUsage() {
   console.log([
     'Usage: node scripts/passcode_ctl.js <command> [args] [--json]',
     'Commands:',
-    '  issue [count=1] [note...]   Mint 1..20 one-time passcodes (takes effect immediately)',
-    '  list                        Show active unused codes and recent used audit entries',
-    '  revoke <CODE>               Revoke a specific unused passcode',
-    '  revoke-all                  Clear all unused passcodes (lock room creation)',
+    '  issue [count=1] [note...]         Mint 1..20 room passcodes (TANK-*)',
+    '  issue-ladder [count=1] [note...]  Mint 1..20 ladder passcodes (RANK-*)',
+    '  list                              Show active unused codes (with scope) and recent used entries',
+    '  revoke <CODE>                     Revoke a specific unused passcode',
+    '  revoke-all                        Clear all unused passcodes (lock room & ladder registration)',
   ].join('\n'));
 }
 
@@ -34,7 +36,9 @@ function main() {
 
   const store = loadStoreFile(FILE_PATH);
 
-  if (cmd === 'issue') {
+  if (cmd === 'issue' || cmd === 'issue-ladder') {
+    const scope = cmd === 'issue-ladder' ? 'ladder' : 'room';
+    const prefix = scope === 'ladder' ? 'RANK' : 'TANK';
     let count = 1;
     let noteParts = args.slice(1);
     if (args[1] && /^\d+$/.test(args[1])) {
@@ -45,21 +49,21 @@ function main() {
     const issued = [];
     const existing = new Set(store.active.map(x => x.code));
     for (let i = 0; i < count; i++) {
-      let code = generatePasscode('TANK');
-      while (existing.has(code)) code = generatePasscode('TANK');
+      let code = generatePasscode(prefix);
+      while (existing.has(code)) code = generatePasscode(prefix);
       existing.add(code);
-      const item = { code, createdAt: new Date().toISOString(), note };
+      const item = { code, scope, createdAt: new Date().toISOString(), note };
       store.active.push(item);
       issued.push(item);
     }
     saveStoreFile(FILE_PATH, store);
 
     if (asJson) {
-      console.log(JSON.stringify({ filePath: FILE_PATH, issued, activeCount: store.active.length }, null, 2));
+      console.log(JSON.stringify({ filePath: FILE_PATH, scope, issued, activeCount: store.active.length }, null, 2));
     } else {
-      console.log(`Issued ${issued.length} one-time passcode(s) in ${FILE_PATH}:`);
+      console.log(`Issued ${issued.length} one-time ${scope} passcode(s) in ${FILE_PATH}:`);
       for (const item of issued) {
-        console.log(`  ${item.code}${item.note ? `  (${item.note})` : ''}`);
+        console.log(`  [${item.scope}] ${item.code}${item.note ? `  (${item.note})` : ''}`);
       }
       console.log(`Active unused count: ${store.active.length}`);
     }
@@ -74,13 +78,15 @@ function main() {
       console.log(`Active (${store.active.length}):`);
       if (!store.active.length) console.log('  (none)');
       for (const item of store.active) {
-        console.log(`  - ${item.code} | ${item.createdAt || '-'}${item.note ? ` | ${item.note}` : ''}`);
+        const sc = normalizeScope(item.scope) === 'ladder' ? '天梯' : '建房';
+        console.log(`  - [${sc}] ${item.code} | ${item.createdAt || '-'}${item.note ? ` | ${item.note}` : ''}`);
       }
       const recent = store.used.slice(-15);
       console.log(`Recent used (${store.used.length} total, showing ${recent.length}):`);
       if (!recent.length) console.log('  (none)');
       for (const item of recent) {
-        console.log(`  - ${item.code} -> room=${item.roomCode || '-'} host=${item.host || '-'} at ${item.usedAt || '-'}`);
+        const sc = normalizeScope(item.scope) === 'ladder' ? '天梯' : '建房';
+        console.log(`  - [${sc}] ${item.code} -> room=${item.roomCode || '-'} host=${item.host || '-'} at ${item.usedAt || '-'}`);
       }
     }
     return;
