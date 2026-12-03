@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AI 对抗竞技场 · 共创者实时比赛平台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b111e'/%3E%3Crect x='14' y='20' width='36' height='24' rx='5' fill='%23fbbf24'/%3E%3Crect x='34' y='28' width='22' height='8' rx='3' fill='%2338bdf8'/%3E%3Ccircle cx='30' cy='32' r='7' fill='%23050811'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -19,10 +20,12 @@
       <span id="hdrPhaseBadge" class="phase-tag">备战中</span>
     </div>
     <nav class="doc-nav">
+      <a class="btn-doc btn-practice" href="/practice" target="_blank" rel="noopener noreferrer">🎯 练习场</a>
       <button class="btn-doc" data-doc="starter-prompt">官方初始提示词</button>
       <button class="btn-doc" data-doc="rules">赛程与规则</button>
       <button class="btn-doc" data-doc="code-spec">AI 代码规范</button>
       <button class="btn-doc" data-doc="guide">参赛指导手册</button>
+      <a class="btn-doc btn-github" href="https://github.com/wang33550/llm-tank-arena-live" target="_blank" rel="noopener noreferrer" title="开源项目仓库（GPL-3.0）"><svg class="gh-ico" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>GitHub</a>
       <button id="btnLeaveRoom" class="btn-xs danger hidden">退出房间</button>
     </nav>
   </header>
@@ -42,10 +45,14 @@
           </label>
           <label id="passcodeWrap" class="hidden">一次性建房口令（用完即销毁，一码一房）
             <input id="createPasscode" type="password" maxlength="40" placeholder="输入管理员发放的一次性口令" />
+            <div id="passcodeHintRow" class="passcode-hint hidden">
+              <span id="passcodeHintText"></span>
+              <button type="button" id="btnCopyContactId" class="btn-xs hidden">复制抖音号</button>
+            </div>
           </label>
           <div class="row-2">
-            <label>初始席位人数（可无限扩容）
-              <input id="createSeats" type="number" min="2" max="64" value="4" />
+            <label>初始席位人数（2–32 人）
+              <input id="createSeats" type="number" min="2" max="32" value="4" />
             </label>
             <label>轮间迭代时长（分钟，上限 60）
               <input id="createIterMin" type="number" min="5" max="60" value="60" />
@@ -69,6 +76,7 @@
             <input id="createShareSource" type="checkbox" />
             我同意在全 4 轮赛后总结算时公开我的各版本源码（不勾选则赛后严格保密）
           </label>
+          <div id="createRoomError" class="form-error hidden" role="alert"></div>
           <button id="btnCreateRoom" class="btn-primary full">创建房间并生成房间号</button>
         </div>
 
@@ -90,20 +98,30 @@
             <input id="joinShareSource" type="checkbox" />
             我同意在全 4 轮赛后总结算时公开我的各版本源码（不勾选则赛后严格保密）
           </label>
+          <div id="joinRoomError" class="form-error hidden" role="alert"></div>
           <button id="btnJoinRoom" class="btn-accent full">进入房间</button>
         </div>
       </div>
-      <div class="notice offline-tip">
-        <strong>赛前自检与离线练兵提示：</strong>为节省公网流量并保证离线可读文档，赛前编写调试与人机对抗请直接使用群内分发的本地离线工具 <code>tank_practice_offline.html</code>（双击即开，<strong>100% 本地零流量</strong>，内置全部规范文档、3 秒沙盒自检器与 11 位原作者 AI 源码对战，含最新 <code>fablev2</code>）；正式比赛才进入上方公网房间！
+      <div class="practice-banner card">
+        <div class="practice-banner-info">
+          <span class="practice-pill">🎯 100% 浏览器本地运行 · 0 服务器算力</span>
+          <h3>单机离线练习场 · 赛前自检与 11 位官方 AI 实战</h3>
+          <p class="muted small">内置全部 11 位原作者 AI（含最新 <code>fablev2</code>）、4 份规范文档与 3 秒沙盒自检器，调试顺手后再进公网正式开战。</p>
+        </div>
+        <div class="practice-banner-actions">
+          <a class="btn-primary btn-sm" href="/practice" target="_blank" rel="noopener noreferrer">⚡ 在线打开练习场</a>
+          <a class="btn-accent btn-sm" href="/practice/download" download="tank_practice_offline.html">📥 下载单文件 (.html)</a>
+        </div>
       </div>
     </section>
 
     <!-- VIEW 2: LOBBY / ITERATING -->
     <section id="viewLobby" class="view hidden">
       <div class="lobby-banner card">
-        <div>
-          <h2 id="lobbyTitle">第 1 轮备战室 · 上传初版代码 (v0)</h2>
-          <p id="lobbySubtitle" class="muted">全员上传通过 3 秒空图体检的纯 JS 算法并点击「准备」后即可开打。</p>
+        <div class="lobby-head-info">
+          <h2 id="lobbyTitle">第 1 轮备战室</h2>
+          <div id="lobbyMetaPills" class="lobby-meta-pills"></div>
+          <p id="lobbySubtitle" class="muted small">上传通过 3 秒沙盒体检的单文件 JS 算法并点击准备即可开战。</p>
         </div>
         <div class="lobby-actions">
           <div id="iterTimerBox" class="timer-box hidden">
@@ -113,7 +131,7 @@
           <div id="hostCapacityControls" class="cap-controls hidden">
             <button id="btnCapMinus" class="btn-xs" title="缩减席位（不能少于当前已入座人数）">- 缩减</button>
             <span id="capDisplay">4 席</span>
-            <button id="btnCapPlus" class="btn-xs" title="扩容席位（不限上限）">+ 扩容</button>
+            <button id="btnCapPlus" class="btn-xs" title="扩容席位（最多 32 人）">+ 扩容</button>
           </div>
           <label id="hostMapControls" class="map-controls hidden">
             <span>地形</span>
@@ -131,42 +149,56 @@
         </div>
       </div>
 
-      <div id="lobbyStandingsBox" class="card hidden" style="margin-bottom:16px">
-        <div class="section-head">
-          <h3 id="lobbyStandingsTitle">战绩总览 · 已完赛第 1 轮</h3>
-          <div id="lobbyRoundTabs" class="round-tabs"></div>
-        </div>
-        <div id="lobbyStandingsBody"></div>
-      </div>
-
       <div class="lobby-grid">
-        <div class="seats-col">
-          <div class="section-head">
-            <h3>参战席位总览（源码轮间保密 · 赛后仅公开已勾选同意者）</h3>
-            <span id="lobbyCounts" class="muted"></span>
+        <div class="seats-col lobby-main-col">
+          <div id="lobbyLeftTabs" class="lobby-left-tabs hidden">
+            <button type="button" class="lobby-tab-btn active" data-lobby-tab="standings">🏆 战绩与总榜</button>
+            <button type="button" id="btnLobbyTabSeats" class="lobby-tab-btn" data-lobby-tab="seats">👥 席位进度 (0/0)</button>
+            <button type="button" id="btnLobbyTabReplay" class="lobby-tab-btn" data-lobby-tab="replay">🎬 回放与导出</button>
           </div>
-          <div id="seatsGrid" class="seats-grid"></div>
 
-          <div id="prevRoundReplayBox" class="card hidden" style="margin-top:16px">
+          <div id="lobbyStandingsBox" class="card hidden">
             <div class="section-head">
-              <h3 id="lobbyExportTitle">第 1 轮比赛数据导出与本地回放（100% 零流量）</h3>
-              <span id="lobbyRoundCacheStatus" class="badge">已缓存 0/10 局录像</span>
+              <h3 id="lobbyStandingsTitle">战绩总览 · 已完赛第 1 轮</h3>
+              <div id="lobbyRoundTabs" class="round-tabs"></div>
+            </div>
+            <div id="lobbyStandingsBody"></div>
+          </div>
+
+          <div id="lobbySeatsPane">
+            <div class="section-head">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <h3>参战席位总览</h3>
+                <span class="badge lock">🔒 轮间源码保密</span>
+              </div>
+              <span id="lobbyCounts" class="muted small"></span>
+            </div>
+            <div id="seatsGrid" class="seats-grid"></div>
+          </div>
+
+          <div id="prevRoundReplayBox" class="card hidden">
+            <div class="section-head">
+              <h3 id="lobbyExportTitle">第 1 轮回放与导出（0 流量）</h3>
+              <span id="lobbyRoundCacheStatus" class="badge">已缓存 0/10 局</span>
             </div>
             <div class="archive-actions">
-              <button id="btnExportLobbyReplayHtml" class="btn-primary btn-sm">🎬 一键下载第 1 轮可播放回放 (.html)</button>
-              <button id="btnExportLobbyRoundJson" class="btn-accent btn-sm">📦 导出第 1 轮原始帧数据 (.json)</button>
-              <button id="btnExportLobbyRoundMd" class="btn-xs">📄 导出第 1 轮文字战报 (.md)</button>
+              <button id="btnExportLobbyReplayHtml" class="btn-primary btn-sm">🎬 下载可播放回放 (.html)</button>
+              <button id="btnExportLobbyRoundJson" class="btn-accent btn-sm">📦 导出帧数据 (.json)</button>
+              <button id="btnExportLobbyRoundMd" class="btn-xs">📄 文字战报 (.md)</button>
             </div>
-            <p class="muted small archive-note"><code>.html</code> 双击即可离线 60fps 观看本轮全部已缓存局（且内置单局 <code>.mp4/.webm</code> 视频录制）；<code>.json</code> 为结构化帧数据（供程序/AI 分析）；下方也可直接录制任意单局视频，均 0 额外流量且不含源码。</p>
+            <p class="muted small archive-note"><code>.html</code> 双击离线观看且内置 <code>.mp4/.webm</code> 录屏，<code>.json</code> 供分析或视频工具链消费，均不含源码。</p>
             <div class="section-head" style="margin-top:12px">
-              <h4 style="margin:0;font-size:13px;color:#cbd5e1">已完赛轮次本地录像回放与单局视频录制（仅限本机已缓存局 · 0 流量）</h4>
+              <h4 style="margin:0;font-size:13px;color:#cbd5e1">单局即时回放与录屏（本机缓存）</h4>
             </div>
             <div id="replayPicker" class="replay-groups"></div>
           </div>
         </div>
 
-        <aside id="playerBench" class="bench-col card">
-          <h3>我的参赛工作台</h3>
+        <aside id="playerBench" class="bench-col card sticky-bench">
+          <div class="bench-head">
+            <h3 id="benchTitle">我的参赛工作台</h3>
+            <span id="benchVerTag" class="badge model">v0 初版</span>
+          </div>
           <div id="spectatorNotice" class="notice hidden">
             你当前处于<strong>观战席</strong>，可直接查看战况与等待开战。
           </div>
@@ -174,17 +206,21 @@
           <div id="benchForm">
             <div id="diagnosticPanel" class="diag-box hidden">
               <div class="diag-head">
-                <strong>上轮专属战报诊断包（严禁场外数据）</strong>
-                <span id="diagRoundTag"></span>
+                <span style="display:inline-flex;align-items:center;gap:6px"><span class="step-pill">STEP 1</span><strong>获取上轮诊断包</strong></span>
+                <span id="diagRoundTag" class="muted small"></span>
               </div>
-              <p class="muted small">已自动提炼死亡原因、阵亡前 3 秒切片与对手风格统计，可直接复制喂给你的 AI 进行本轮迭代。</p>
+              <p class="muted small" style="margin:4px 0 0">提炼阵亡原因、前 3 秒子弹切片与对手统计，直接喂给 AI 定向优化。</p>
               <div class="diag-btns">
-                <button id="btnCopyDiagPrompt" class="btn-accent btn-sm">一键复制 AI 迭代 Prompt</button>
-                <button id="btnDownloadDiagMd" class="btn-xs">下载诊断 .md</button>
-                <button id="btnDownloadDiagJson" class="btn-xs">下载诊断 .json</button>
-                <button id="btnCopyCurlCmds" class="btn-xs">复制 AI 拉取/自检命令</button>
-                <button id="btnCarryOver" class="btn-xs">沿用上一版代码</button>
+                <button id="btnCopyDiagPrompt" class="btn-accent btn-sm" style="width:100%">📋 一键复制 AI 迭代 Prompt</button>
+                <button id="btnDownloadDiagMd" class="btn-xs">诊断 .md</button>
+                <button id="btnDownloadDiagJson" class="btn-xs">诊断 .json</button>
+                <button id="btnCopyCurlCmds" class="btn-xs">AI 自检命令</button>
               </div>
+            </div>
+
+            <div id="benchStep2Head" class="bench-step-head hidden">
+              <span style="display:inline-flex;align-items:center;gap:6px"><span class="step-pill">STEP 2</span><strong>提交新版或沿用上版</strong></span>
+              <button type="button" id="btnCarryOver" class="btn-xs">⏭ 沿用上一版</button>
             </div>
 
             <div class="row-2">
@@ -207,14 +243,18 @@
             <label id="customModelWrap" class="hidden">自定义模型名称
               <input id="inpCustomModel" type="text" maxlength="24" placeholder="例如：Kimi k2 / 自研规则引擎" />
             </label>
-            <label>本轮迭代说明（做了哪些优化 / 修改）
-              <textarea id="inpIterNote" rows="2" maxlength="160" placeholder="例如：v1 修复炮口贴墙开火自杀，增强 2 跳反弹预判"></textarea>
+            <label><span id="lblIterNote">坦克简介 / 战术思路</span>
+              <textarea id="inpIterNote" rows="2" maxlength="160" placeholder="例如：主打 2 跳反弹预判与边缘走位避弹"></textarea>
             </label>
 
             <div id="dropZone" class="drop-zone">
-              <p><strong>上传单文件 JavaScript 算法（.js）</strong></p>
-              <p class="muted small">支持 TT.registerAI / module.exports / export default / act(obs, state)<br>上传后立刻进行 3 秒空白迷宫沙盒预检（零对手泄露）</p>
-              <input id="fileCodeInput" type="file" accept=".js,.mjs,.txt" />
+              <label class="drop-zone-inner" for="fileCodeInput">
+                <div class="drop-icon">⬆</div>
+                <strong>点击选择或拖拽单文件 .js 算法</strong>
+                <span class="muted small">支持 TT.registerAI / module.exports / export / act · 自动 3 秒迷宫体检</span>
+                <span class="drop-trigger-pill">选择 .js 文件</span>
+              </label>
+              <input id="fileCodeInput" class="sr-file-input" type="file" accept=".js,.mjs,.txt" />
             </div>
 
             <div id="preflightResult" class="preflight-box hidden"></div>
@@ -227,6 +267,22 @@
 
     <!-- VIEW 3: LIVE MATCH / REPLAY -->
     <section id="viewMatch" class="view hidden">
+      <div id="matchLoadingStage" class="loading-stage card hidden">
+        <div class="loading-head">
+          <div id="loadingRoundEyebrow" class="loading-eyebrow">ROUND 1 / 4 · BATTLE LOADING</div>
+          <h2 id="loadingRoundTitle" class="loading-title">第 1 轮 · 第 1/10 局</h2>
+          <div id="loadingMetaLine" class="loading-meta">地形 9×9 · 隔离沙盒推演中</div>
+        </div>
+        <div id="loadingRosterGrid" class="loading-roster-grid"></div>
+        <div class="loading-progress-dock">
+          <div class="loading-progress-track">
+            <div id="loadingProgressFill" class="loading-progress-fill" style="width:5%"></div>
+          </div>
+          <strong id="loadingPercent" class="loading-percent">5%</strong>
+        </div>
+      </div>
+
+      <div id="matchLiveShell">
       <div class="match-topbar card">
         <div class="match-meta">
           <span id="matchStageBadge" class="phase-tag">第 1/4 轮 · 第 1/10 局</span>
@@ -276,6 +332,7 @@
             <div id="killFeedList" class="kill-feed"></div>
           </div>
         </aside>
+      </div>
       </div>
     </section>
 
@@ -348,7 +405,8 @@
       <span>Original Author: ch126</span> ·
       <span>Douyin: 20989472016</span> ·
       <a href="https://github.com/ch126/llm-tank-arena" target="_blank" rel="noopener noreferrer">Source: https://github.com/ch126/llm-tank-arena</a> ·
-      <span>GPL-3.0 (Section 7(b))</span>
+      <span>GPL-3.0 (Section 7(b))</span> ·
+      <a href="https://github.com/wang33550/llm-tank-arena-live" target="_blank" rel="noopener noreferrer">共创竞技场开源仓库：wang33550/llm-tank-arena-live</a>
     </footer>
   </main>
 

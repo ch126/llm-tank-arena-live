@@ -7,11 +7,26 @@ const path = require('path');
 const zlib = require('zlib');
 const { URL } = require('url');
 const { WebSocketServer } = require('ws');
-const { RoomManager } = require('./room_manager');
+const { RoomManager, MAX_ROOM_SEATS } = require('./room_manager');
 const { createPasscodeStore } = require('./passcode_store');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const DOCS_DIR = path.join(__dirname, '..', 'docs');
+const OFFLINE_PRACTICE_PATH = path.join(__dirname, '..', 'offline', 'tank_practice_offline.html');
+
+let cachedPracticeAsset = null;
+function getPracticeAsset() {
+  if (!fs.existsSync(OFFLINE_PRACTICE_PATH)) return null;
+  const stat = fs.statSync(OFFLINE_PRACTICE_PATH);
+  if (cachedPracticeAsset && cachedPracticeAsset.mtimeMs === stat.mtimeMs && cachedPracticeAsset.size === stat.size) {
+    return cachedPracticeAsset;
+  }
+  const rawBuf = fs.readFileSync(OFFLINE_PRACTICE_PATH);
+  const gzBuf = zlib.gzipSync(rawBuf, { level: 6 });
+  const etag = `"prac-${stat.mtimeMs.toString(36)}-${stat.size.toString(36)}"`;
+  cachedPracticeAsset = { mtimeMs: stat.mtimeMs, size: stat.size, rawBuf, gzBuf, etag };
+  return cachedPracticeAsset;
+}
 
 const DOC_MAP = {
   rules: '赛程与比赛规则.md',
@@ -146,6 +161,11 @@ function createArenaServer(opts = {}) {
   const passcodeStore = createPasscodeStore(opts);
   const limitRoomCreate = createRateLimiter(15);
   const limitPreflight = createRateLimiter(40);
+  const passcodeHint = String(opts.passcodeHint ?? process.env.ARENA_PASSCODE_HINT ?? '').trim();
+  const contactId = String(opts.contactId ?? process.env.ARENA_CONTACT_ID ?? '').trim();
+  const passcodeErrMsg = passcodeHint
+    ? `建房口令无效或已被使用销毁（${passcodeHint}）。`
+    : '建房口令无效或已被使用销毁，请向管理员领取新的一次性口令。';
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -167,6 +187,9 @@ function createArenaServer(opts = {}) {
           defaultGamesPerRound: 10,
           defaultMaxGameSec: 120,
           maxIterationMinutes: 60,
+          maxRoomSeats: MAX_ROOM_SEATS,
+          passcodeHint,
+          contactId,
         });
       }
 
@@ -181,6 +204,46 @@ function createArenaServer(opts = {}) {
         return sendJson(res, 200, { slug, title: fileName.replace(/\.md$/, ''), content }, req);
       }
 
+      // 1b) Offline Practice Arena (/practice & /practice/download)
+      if (req.method === 'GET' && (p === '/practice' || p === '/practice/' || p === '/practice/download')) {
+        const asset = getPracticeAsset();
+        if (!asset) {
+          res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('单机练习场文件尚未部署');
+          return;
+        }
+        const isDownload = p === '/practice/download';
+        if (!isDownload && req.headers['if-none-match'] === asset.etag) {
+          res.writeHead(304, {
+            ...SECURITY_HEADERS,
+            'ETag': asset.etag,
+            'Cache-Control': 'public, max-age=3600',
+            'Vary': 'Accept-Encoding',
+          });
+          res.end();
+          return;
+        }
+        const headers = {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600',
+          'ETag': asset.etag,
+          'Vary': 'Accept-Encoding',
+        };
+        if (isDownload) {
+          headers['Content-Disposition'] = 'attachment; filename="tank_practice_offline.html"';
+        }
+        if (canGzip(req)) {
+          headers['Content-Encoding'] = 'gzip';
+          res.writeHead(200, headers);
+          res.end(asset.gzBuf);
+        } else {
+          res.writeHead(200, headers);
+          res.end(asset.rawBuf);
+        }
+        return;
+      }
+
       // 2) Create Room
       if (req.method === 'POST' && p === '/api/rooms') {
         if (!limitRoomCreate(clientIp)) {
@@ -188,7 +251,7 @@ function createArenaServer(opts = {}) {
         }
         const body = await readJsonBody(req);
         if (passcodeStore.isEnabled() && !passcodeStore.peekValid(body.passcode)) {
-          return sendJson(res, 403, { error: '建房口令无效或已被使用销毁，请向管理员领取新的一次性口令。' });
+          return sendJson(res, 403, { error: passcodeErrMsg });
         }
         const { room, token, seatId } = manager.createRoom(body);
         if (passcodeStore.isEnabled()) {
@@ -198,7 +261,7 @@ function createArenaServer(opts = {}) {
           });
           if (!burned) {
             manager.rooms.delete(room.code);
-            return sendJson(res, 403, { error: '建房口令无效或已被使用销毁，请向管理员领取新的一次性口令。' });
+            return sendJson(res, 403, { error: passcodeErrMsg });
           }
         }
         return sendJson(res, 201, {
@@ -337,25 +400,39 @@ function createArenaServer(opts = {}) {
       }
 
       const ext = path.extname(filePath).toLowerCase();
+      const stat = fs.statSync(filePath);
+      const isHtmlEntry = path.basename(filePath) === 'index.html';
+      const etag = isHtmlEntry ? '' : `"${stat.mtimeMs.toString(36)}-${stat.size.toString(36)}"`;
+      const cacheCtl = isHtmlEntry ? 'no-store' : 'no-cache, must-revalidate';
+      if (etag && req.headers['if-none-match'] === etag) {
+        res.writeHead(304, {
+          ...SECURITY_HEADERS,
+          'ETag': etag,
+          'Cache-Control': cacheCtl,
+          'Vary': 'Accept-Encoding',
+        });
+        res.end();
+        return;
+      }
       const rawBuf = fs.readFileSync(filePath);
       const isText = ext === '.html' || ext === '.css' || ext === '.js' || ext === '.json' || ext === '.md' || ext === '.svg';
+      const baseHeaders = {
+        ...SECURITY_HEADERS,
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Cache-Control': cacheCtl,
+      };
+      if (etag) baseHeaders['ETag'] = etag;
       if (isText && rawBuf.length >= 1024 && canGzip(req)) {
         const gz = zlib.gzipSync(rawBuf, { level: 6 });
         res.writeHead(200, {
-          ...SECURITY_HEADERS,
-          'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+          ...baseHeaders,
           'Content-Encoding': 'gzip',
           'Vary': 'Accept-Encoding',
-          'Cache-Control': 'no-cache, must-revalidate',
         });
         res.end(gz);
         return;
       }
-      res.writeHead(200, {
-        ...SECURITY_HEADERS,
-        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-        'Cache-Control': 'no-cache, must-revalidate',
-      });
+      res.writeHead(200, baseHeaders);
       res.end(rawBuf);
     } catch (err) {
       sendJson(res, 400, { error: sanitizeErrorMessage(err) });

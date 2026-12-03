@@ -20,6 +20,7 @@
     currentDocMarkdown: '',
     sortMode: 'total',     // 'total' | 'game'
     bannerEnabled: true,
+    lobbyLeftTab: 'standings',
     lobbyStandingsTab: 'total',
     resultsRoundTab: null,
     lastKnownCompletedRound: 0,
@@ -27,6 +28,7 @@
     activeVideoExport: null,
     prefetchingKeys: new Set(),
     lastXRaySig: '',
+    loadingRosterSig: '',
     localPackCache: new Map(),    // `${roundNo}:${gameNo}` -> packed_v1 JSON cached from live playback
     localSummaryCache: new Map(), // `${roundNo}:${gameNo}` -> game_end summary
   };
@@ -159,12 +161,14 @@
     state.feedEvents = [];
     state.replayMode = false;
     state.latestDiagnostic = null;
+    state.lobbyLeftTab = 'standings';
     state.lobbyStandingsTab = 'total';
     state.resultsRoundTab = null;
     state.lastKnownCompletedRound = 0;
     state.prefetchingKeys.clear();
     state.lastXRaySig = '';
     $('xrayHudBar')?.classList.add('hidden');
+    hideMatchLoadingStage();
     state.localPackCache.clear();
     state.localSummaryCache.clear();
     state.ws = null;
@@ -201,7 +205,7 @@
       .replace(/\*\*`([^`\n]+)`\*\*/g, '<strong><code>$1</code></strong>')
       .replace(/`([^`\n]+)`/g, '<code>$1</code>')
       .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/(?<!\*)\*(?!\s|\*)([^*\n]+?)(?<!\s)\*(?!\*)/g, '<em>$1</em>');
+      .replace(/(^|[^*])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?!\*)/g, '$1<em>$2</em>');
 
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
@@ -266,6 +270,169 @@
     return html.join('\n');
   }
 
+  const LOADING_PALETTE = [
+    [98, 24, 34],   // #1 Crimson
+    [20, 62, 100],  // #2 Electric Blue
+    [12, 92, 52],   // #3 Emerald
+    [100, 76, 12],  // #4 Gold
+    [72, 34, 100],  // #5 Violet
+    [8, 90, 96],    // #6 Cyan
+    [100, 48, 14],  // #7 Orange
+    [100, 32, 78],  // #8 Magenta
+    [92, 94, 98],   // #9 Titanium
+    [78, 96, 18],   // #10 Lime
+  ];
+
+  function getSeatPaletteColor(idx) {
+    let pct;
+    if (idx < LOADING_PALETTE.length) {
+      pct = LOADING_PALETTE[idx];
+    } else {
+      const hue = (18 + (idx - 10) * 137.508) % 360;
+      const s = 0.85, l = 0.58;
+      const c = (1 - Math.abs(2 * l - 1)) * s;
+      const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+      const m = l - c / 2;
+      let r = 0, g = 0, b = 0;
+      if (hue < 60) [r, g, b] = [c, x, 0];
+      else if (hue < 120) [r, g, b] = [x, c, 0];
+      else if (hue < 180) [r, g, b] = [0, c, x];
+      else if (hue < 240) [r, g, b] = [0, x, c];
+      else if (hue < 300) [r, g, b] = [x, 0, c];
+      else [r, g, b] = [c, 0, x];
+      pct = [Math.round((r + m) * 100), Math.round((g + m) * 100), Math.round((b + m) * 100)];
+    }
+    const r = Math.round(pct[0] * 2.55);
+    const g = Math.round(pct[1] * 2.55);
+    const b = Math.round(pct[2] * 2.55);
+    return {
+      rgb: `rgb(${r}, ${g}, ${b})`,
+      glow: `rgba(${r}, ${g}, ${b}, 0.34)`,
+    };
+  }
+
+  function buildTankPreviewSvg(rgb) {
+    return `
+      <svg class="load-tank-svg" viewBox="0 0 110 78" aria-hidden="true">
+        <defs>
+          <linearGradient id="hullGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#1e293b"/>
+            <stop offset="100%" stop-color="#090d16"/>
+          </linearGradient>
+        </defs>
+        <circle cx="48" cy="39" r="32" fill="none" stroke="rgba(251,191,36,0.16)" stroke-width="1" stroke-dasharray="4 4"/>
+        <rect x="18" y="12" width="56" height="12" rx="3" fill="#0b111e" stroke="#475569" stroke-width="1.4"/>
+        <rect x="18" y="54" width="56" height="12" rx="3" fill="#0b111e" stroke="#475569" stroke-width="1.4"/>
+        <line x1="25" y1="13" x2="25" y2="23" stroke="#d4af37" stroke-opacity="0.45" stroke-width="1.4"/>
+        <line x1="36" y1="13" x2="36" y2="23" stroke="#d4af37" stroke-opacity="0.45" stroke-width="1.4"/>
+        <line x1="47" y1="13" x2="47" y2="23" stroke="#d4af37" stroke-opacity="0.45" stroke-width="1.4"/>
+        <line x1="58" y1="13" x2="58" y2="23" stroke="#d4af37" stroke-opacity="0.45" stroke-width="1.4"/>
+        <line x1="25" y1="55" x2="25" y2="65" stroke="#d4af37" stroke-opacity="0.45" stroke-width="1.4"/>
+        <line x1="36" y1="55" x2="36" y2="65" stroke="#d4af37" stroke-opacity="0.45" stroke-width="1.4"/>
+        <line x1="47" y1="55" x2="47" y2="65" stroke="#d4af37" stroke-opacity="0.45" stroke-width="1.4"/>
+        <line x1="58" y1="55" x2="58" y2="65" stroke="#d4af37" stroke-opacity="0.45" stroke-width="1.4"/>
+        <rect x="21" y="21" width="50" height="36" rx="5" fill="url(#hullGrad)" stroke="${rgb}" stroke-width="2.4"/>
+        <rect x="27" y="26" width="38" height="26" rx="3" fill="${rgb}" fill-opacity="0.16" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"/>
+        <rect x="52" y="34" width="44" height="10" rx="3" fill="#1e293b" stroke="${rgb}" stroke-width="1.8"/>
+        <rect x="90" y="32.5" width="7" height="13" rx="2" fill="#fbbf24"/>
+        <circle cx="46" cy="39" r="13" fill="#0f172a" stroke="${rgb}" stroke-width="2.2"/>
+        <circle cx="46" cy="39" r="5" fill="#fbbf24"/>
+      </svg>
+    `;
+  }
+
+  function hideMatchLoadingStage() {
+    $('matchLoadingStage')?.classList.add('hidden');
+    $('matchLiveShell')?.classList.remove('hidden');
+    state.loadingRosterSig = '';
+  }
+
+  function showMatchLoadingStage(info = {}) {
+    const stage = $('matchLoadingStage');
+    const liveShell = $('matchLiveShell');
+    if (!stage || !liveShell) return;
+    liveShell.classList.add('hidden');
+    stage.classList.remove('hidden');
+
+    const room = state.room;
+    const rNo = info.roundNo || room?.currentRound || 1;
+    const maxR = room?.maxRounds || 4;
+    const gNo = info.gameNo || 1;
+    const totG = info.totalGames || room?.gamesPerRound || 10;
+    const isOt = Boolean(info.isOvertime);
+    const effBoard = room?.effectiveBoard || { cols: 9, rows: 9 };
+    const occupied = (room?.seats || []).filter(s => s.occupied);
+
+    const eyebrow = $('loadingRoundEyebrow');
+    if (eyebrow) {
+      eyebrow.textContent = `ROUND ${rNo} / ${maxR} · ${isOt ? 'OVERTIME LOADING' : 'BATTLE LOADING'}`;
+    }
+    const titleEl = $('loadingRoundTitle');
+    if (titleEl) {
+      titleEl.textContent = isOt
+        ? `第 ${rNo} 轮 · 第 ${gNo}/${totG} 局 ⚡ 骤死加时推演`
+        : `第 ${rNo} 轮 · 第 ${gNo}/${totG} 局`;
+    }
+    const metaEl = $('loadingMetaLine');
+    if (metaEl) {
+      const otTag = room?.config?.overtimeOn !== false ? ` · 平局缩圈加时 ${room?.config?.overtimeMaxSec || 45}s` : '';
+      metaEl.textContent = `地形 ${effBoard.cols}×${effBoard.rows} · ${occupied.length} 名选手同台推演${otTag}`;
+    }
+
+    const rosterGrid = $('loadingRosterGrid');
+    if (rosterGrid) {
+      const standingMap = new Map((room?.standings || []).map(st => [st.seatId, st]));
+      const sig = `${rNo}:${room?.mySeatId || 0}:` + occupied.map(s => `${s.seatId}:${s.tankName}:${s.baseModel}:${s.currentVersion}:${s.iterationNote}`).join('|');
+      if (sig !== state.loadingRosterSig) {
+        state.loadingRosterSig = sig;
+        rosterGrid.classList.toggle('compact-grid', occupied.length >= 9);
+        rosterGrid.innerHTML = occupied.map((s, idx) => {
+          const pal = getSeatPaletteColor(idx);
+          const isMe = s.seatId === room?.mySeatId;
+          const stRow = standingMap.get(s.seatId);
+          const rankHtml = stRow ? `<span>总榜 #${stRow.overallRank} · ${stRow.totalScore}分</span>` : '';
+          const bio = s.iterationNote || (s.currentVersion === 0 ? '初版出战代码已通过 3 秒迷宫体检' : `第 ${s.currentVersion} 轮进化版本就绪`);
+          const speedTxt = s.preflight?.avgMs != null ? `⚡ ${s.preflight.avgMs} ms/帧` : '已通过沙盒预检';
+          return `
+            <div class="load-hero-card ${isMe ? 'me' : ''}" style="--seat-color:${pal.rgb};--seat-glow:${pal.glow}">
+              <div class="load-card-top">
+                <span class="load-seat-tag">#${s.seatId} · v${s.currentVersion}${s.isHost ? ' · 房主' : ''}${isMe ? ' · 我' : ''}</span>
+                <span class="load-model-pill" title="${escapeHtml(s.baseModel)}">${escapeHtml(s.baseModel)}</span>
+              </div>
+              <div class="load-tank-stage">${buildTankPreviewSvg(pal.rgb)}</div>
+              <div class="load-tank-name" title="${escapeHtml(s.tankName)}">${escapeHtml(s.tankName)}</div>
+              <div class="load-pilot-line">
+                <span class="load-pilot-name">共创者：${escapeHtml(s.nickname)}</span>
+                ${rankHtml}
+              </div>
+              <div class="load-bio" title="${escapeHtml(bio)}">${escapeHtml(bio)}</div>
+              <div class="load-card-foot">
+                <span>${speedTxt}</span>
+                <span class="load-ready-dot">算法已装载</span>
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
+    }
+
+    let pct = 5;
+    const otMax = room?.config?.overtimeMaxSec || 45;
+    if (isOt) {
+      pct = Math.min(99, 86 + Math.round(((Number(info.simSec) || 0) / Math.max(1, otMax)) * 13));
+    } else if (info.simSec != null && info.maxGameSec) {
+      pct = Math.min(98, Math.max(6, Math.round((Number(info.simSec) / Math.max(1, Number(info.maxGameSec))) * 100)));
+    }
+
+    const pctEl = $('loadingPercent');
+    const fillEl = $('loadingProgressFill');
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (fillEl) {
+      fillEl.style.width = `${pct}%`;
+      fillEl.classList.toggle('overtime', isOt);
+    }
+  }
+
   function connectWs(code, token) {
     if (state.ws) {
       try { state.ws.close(); } catch (_) {}
@@ -284,16 +451,17 @@
         showView('viewMatch');
         $('matchStageBadge').textContent = `第 ${msg.roundNo}/${state.room?.maxRounds || 4} 轮 · 第 ${msg.gameNo}/${msg.totalGames} 局`;
         $('matchClock').textContent = '0.0s';
-        const banner = $('gameOverlayBanner');
-        banner.textContent = `正在隔离沙盒推演第 ${msg.gameNo}/${msg.totalGames} 局物理帧，准备开战...`;
-        banner.classList.remove('hidden');
+        showMatchLoadingStage({ roundNo: msg.roundNo, gameNo: msg.gameNo, totalGames: msg.totalGames });
       } else if (msg.type === 'game_progress') {
         if (state.replayMode) return;
-        const banner = $('gameOverlayBanner');
-        banner.textContent = msg.isOvertime
-          ? `⚡ 正在隔离沙盒推演第 ${msg.gameNo}/${msg.totalGames} 局高爆加时赛 · 已模拟 ${msg.simSec}s...`
-          : `正在隔离沙盒推演第 ${msg.gameNo}/${msg.totalGames} 局 · 已模拟 ${msg.simSec}s / ${msg.maxGameSec}s...`;
-        banner.classList.remove('hidden');
+        showMatchLoadingStage({
+          roundNo: msg.roundNo,
+          gameNo: msg.gameNo,
+          totalGames: msg.totalGames,
+          simSec: msg.simSec,
+          maxGameSec: msg.maxGameSec,
+          isOvertime: !!msg.isOvertime,
+        });
       } else if (msg.type === 'game_prefetched') {
         const pkKey = `${msg.roundNo}:${msg.gameNo}`;
         if (!state.localPackCache.has(pkKey) && !state.prefetchingKeys.has(pkKey) && msg.liveUrl) {
@@ -315,6 +483,7 @@
         player.paused = false;
         $('gameOverlayBanner').classList.add('hidden');
         $('highlightToastBar')?.classList.add('hidden');
+        hideMatchLoadingStage();
         showView('viewMatch');
         renderMatchHeader();
         initTelemetryDom(state.liveHeader);
@@ -418,7 +587,14 @@
       if (!state.replayMode) showView('viewLobby');
       renderLobby(room);
     } else if (room.phase === 'ROUND_RUNNING') {
-      if (!state.replayMode) showView('viewMatch');
+      if (!state.replayMode) {
+        showView('viewMatch');
+        if (!room.liveHeader && !state.liveHeader) {
+          showMatchLoadingStage({ roundNo: room.currentRound, gameNo: 1, totalGames: room.gamesPerRound });
+        } else {
+          hideMatchLoadingStage();
+        }
+      }
       renderMatchHeader();
     } else if (room.phase === 'FINISHED') {
       if (!state.replayMode) showView('viewResults');
@@ -426,17 +602,63 @@
     }
   }
 
+  function applyLobbyTabVisibility(hasCompletedRounds) {
+    const tabsBar = $('lobbyLeftTabs');
+    const standingsBox = $('lobbyStandingsBox');
+    const seatsPane = $('lobbySeatsPane');
+    const replayBox = $('prevRoundReplayBox');
+    if (!hasCompletedRounds) {
+      tabsBar?.classList.add('hidden');
+      standingsBox?.classList.add('hidden');
+      replayBox?.classList.add('hidden');
+      seatsPane?.classList.remove('hidden');
+      return;
+    }
+    tabsBar?.classList.remove('hidden');
+    const active = ['standings', 'seats', 'replay'].includes(state.lobbyLeftTab) ? state.lobbyLeftTab : 'standings';
+    document.querySelectorAll('[data-lobby-tab]').forEach(b => {
+      b.classList.toggle('active', b.dataset.lobbyTab === active);
+    });
+    standingsBox?.classList.toggle('hidden', active !== 'standings');
+    seatsPane?.classList.toggle('hidden', active !== 'seats');
+    replayBox?.classList.toggle('hidden', active !== 'replay');
+  }
+
+  document.querySelectorAll('[data-lobby-tab]').forEach(btn => {
+    btn.onclick = () => {
+      state.lobbyLeftTab = btn.dataset.lobbyTab || 'standings';
+      applyLobbyTabVisibility(Boolean(state.room?.completedRounds?.length));
+    };
+  });
+
   function renderLobby(room) {
     const targetVer = room.currentRound - 1;
     const effBoard = room.effectiveBoard || { cols: 9, rows: 9 };
-    const otHint = room.config.overtimeOn !== false ? ` · 平局缩圈加时 ${room.config.overtimeMaxSec || 45}s` : '';
-    const mapHint = `当前地形 ${effBoard.cols}×${effBoard.rows}${otHint}`;
-    $('lobbyTitle').textContent = room.phase === 'LOBBY'
-      ? `第 1 轮备战室 · 上传初版代码 (v0)`
-      : `第 ${room.currentRound} 轮迭代期 · 上传进化版本 (v${targetVer})`;
-    $('lobbySubtitle').textContent = room.phase === 'LOBBY'
-      ? `每轮打 ${room.gamesPerRound} 局（单局常规 ${room.config.maxGameSec}s · ${mapHint}）。严禁使用场外数据各自优化。`
-      : `请仅基于系统分发的第 1–${room.currentRound - 1} 轮战报优化算法（${mapHint}）；倒计时结束未传新版将自动沿用上版。`;
+    const otMax = room.config.overtimeMaxSec || 45;
+    const isLobby = room.phase === 'LOBBY';
+    $('lobbyTitle').textContent = isLobby
+      ? `第 1 轮备战室`
+      : `第 ${room.currentRound} 轮迭代期`;
+
+    const metaPills = $('lobbyMetaPills');
+    if (metaPills) {
+      const pills = [
+        `<span class="meta-pill accent">${room.gamesPerRound} 局/轮</span>`,
+        `<span class="meta-pill">常规 ${room.config.maxGameSec}s</span>`,
+        `<span class="meta-pill">地形 ${effBoard.cols}×${effBoard.rows}</span>`,
+      ];
+      if (room.config.overtimeOn !== false) {
+        pills.push(`<span class="meta-pill ot">⚡ 加时 ${otMax}s</span>`);
+      }
+      if (!isLobby) {
+        pills.push(`<span class="meta-pill">🔒 仅限使用官方战报</span>`);
+      }
+      metaPills.innerHTML = pills.join('');
+    }
+
+    $('lobbySubtitle').textContent = isLobby
+      ? `上传通过 3 秒沙盒体检的单文件 JS 算法并点击「准备」即可开战。`
+      : `倒计时结束前提交新版算法或沿用上一版代码，超时未传将自动沿用上版。`;
 
     // Timer
     if (room.phase === 'ITERATING' && room.iterationDeadline) {
@@ -463,30 +685,40 @@
       $('btnStartRound').classList.remove('hidden');
       $('capDisplay').textContent = `${room.seatCapacity} 席`;
       $('btnCapMinus').disabled = room.seatCapacity <= Math.max(2, room.occupiedCount);
+      $('btnCapPlus').disabled = room.seatCapacity >= 32;
       $('btnStartRound').textContent = `开始第 ${room.currentRound} 轮战斗（${room.gamesPerRound} 局）`;
       const occupiedSeats = room.seats.filter(s => s.occupied);
       const allReadyLobby = occupiedSeats.length >= 2 && occupiedSeats.every(s => s.ready);
-      $('btnStartRound').disabled = occupiedSeats.length < 2 || (room.phase === 'LOBBY' && !allReadyLobby);
+      $('btnStartRound').disabled = occupiedSeats.length < 2 || (isLobby && !allReadyLobby);
     } else {
       $('hostCapacityControls').classList.add('hidden');
       $('hostMapControls')?.classList.add('hidden');
       $('btnStartRound').classList.add('hidden');
     }
 
-    $('lobbyCounts').textContent = `已入座 ${room.occupiedCount}/${room.seatCapacity} 人 · 观战 ${room.spectatorCount} 人`;
+    const occupiedSeatsAll = room.seats.filter(s => s.occupied);
+    const readyCount = occupiedSeatsAll.filter(s => s.ready).length;
+    $('lobbyCounts').textContent = `已入座 ${room.occupiedCount}/${room.seatCapacity} · 已准备 ${readyCount}/${occupiedSeatsAll.length} · 观战 ${room.spectatorCount}`;
+    if ($('btnLobbyTabSeats')) {
+      $('btnLobbyTabSeats').textContent = `👥 席位进度 (${readyCount}/${occupiedSeatsAll.length})`;
+    }
 
     // Seats grid
     const standingMap = new Map((room.standings || []).map(st => [st.seatId, st]));
     const hasCompletedRounds = Boolean(room.completedRounds?.length);
     const grid = $('seatsGrid');
     grid.innerHTML = '';
+    let occupiedColorIdx = 0;
     for (const s of room.seats) {
       const card = document.createElement('div');
       const isMe = s.seatId === room.mySeatId;
-      card.className = `seat-card ${s.occupied ? '' : 'empty'} ${isMe ? 'me' : ''} ${s.ready ? 'ready' : ''}`;
+      card.className = `seat-card ${s.occupied ? 'occupied' : 'empty'} ${isMe ? 'me' : ''} ${s.ready ? 'ready' : ''}`;
       if (!s.occupied) {
         card.innerHTML = `<div class="seat-top"><span class="seat-num">席位 #${s.seatId}</span><span class="badge">空位</span></div><div class="muted small">等待共创者通过房间号加入...</div>`;
       } else {
+        const pal = getSeatPaletteColor(occupiedColorIdx++);
+        card.style.setProperty('--seat-color', pal.rgb);
+        card.style.setProperty('--seat-glow', pal.glow);
         const pfBadge = s.preflight
           ? (s.preflight.ok
             ? `<span class="badge ok">体检通过 ${s.preflight.avgMs}ms</span>`
@@ -512,7 +744,7 @@
             ${pfBadge}
             ${shareBadge}
           </div>
-          <div class="muted small">${escapeHtml(s.iterationNote || (s.currentVersion === 0 ? '暂无说明' : '待补充本轮迭代说明'))}</div>
+          <div class="muted small">${escapeHtml(s.iterationNote || (s.currentVersion === 0 ? '暂无简介' : '待补充本轮优化说明'))}</div>
         `;
       }
       grid.appendChild(card);
@@ -520,6 +752,9 @@
 
     // Personal bench
     const mySeat = room.seats.find(s => s.seatId === room.mySeatId);
+    if ($('benchVerTag')) {
+      $('benchVerTag').textContent = isLobby ? 'v0 初版' : `v${targetVer} 进化版`;
+    }
     if (!mySeat) {
       $('spectatorNotice').classList.remove('hidden');
       $('benchForm').classList.add('hidden');
@@ -529,9 +764,19 @@
       if (!$('inpTankName').dataset.dirty) $('inpTankName').value = mySeat.tankName;
       if (room.phase === 'ITERATING') {
         $('diagnosticPanel').classList.remove('hidden');
+        $('benchStep2Head')?.classList.remove('hidden');
         $('diagRoundTag').textContent = `基于第 1–${room.currentRound - 1} 轮`;
       } else {
         $('diagnosticPanel').classList.add('hidden');
+        $('benchStep2Head')?.classList.add('hidden');
+      }
+      if ($('lblIterNote')) {
+        $('lblIterNote').textContent = isLobby ? '坦克简介 / 战术思路' : '本轮优化说明（做了哪些改动）';
+      }
+      if ($('inpIterNote')) {
+        $('inpIterNote').placeholder = isLobby
+          ? '例如：主打 2 跳反弹预判与边缘走位避弹'
+          : `例如：v${targetVer} 修复炮口贴墙自杀，优化残局激光预判`;
       }
 
       const btnReady = $('btnToggleReady');
@@ -542,13 +787,13 @@
     }
 
     // Completed rounds: standings dashboard (current + prior rounds) & per-round export/replay
-    if (room.completedRounds?.length) {
+    if (hasCompletedRounds) {
       const lastR = room.completedRounds[room.completedRounds.length - 1].roundNo;
       if (lastR !== state.lastKnownCompletedRound) {
         state.lastKnownCompletedRound = lastR;
         state.lobbyStandingsTab = 'total';
+        state.lobbyLeftTab = 'standings';
       }
-      $('lobbyStandingsBox')?.classList.remove('hidden');
       if ($('lobbyStandingsTitle')) {
         $('lobbyStandingsTitle').textContent = lastR > 1
           ? `战绩总览 · 已完赛第 1–${lastR} 轮（本轮第 ${lastR} 轮）`
@@ -566,20 +811,20 @@
         },
       });
 
-      $('prevRoundReplayBox').classList.remove('hidden');
       const cacheInfo = getRoundCacheInfo(room, lastR);
-      $('lobbyExportTitle').textContent = `第 ${lastR} 轮比赛数据导出与本地回放（100% 零流量）`;
-      $('lobbyRoundCacheStatus').textContent = `本轮已缓存 ${cacheInfo.cachedGames.length}/${cacheInfo.totalGames} 局录像`;
-      if ($('btnExportLobbyReplayHtml')) {
-        $('btnExportLobbyReplayHtml').textContent = `🎬 一键下载第 ${lastR} 轮可播放回放 (.html)`;
+      $('lobbyExportTitle').textContent = `第 ${lastR} 轮回放与导出（0 流量）`;
+      $('lobbyRoundCacheStatus').textContent = `已缓存 ${cacheInfo.cachedGames.length}/${cacheInfo.totalGames} 局`;
+      if ($('btnLobbyTabReplay')) {
+        $('btnLobbyTabReplay').textContent = `🎬 回放与导出 (${cacheInfo.cachedGames.length}/${cacheInfo.totalGames})`;
       }
-      $('btnExportLobbyRoundJson').textContent = `📦 导出第 ${lastR} 轮原始帧数据 (.json)`;
-      $('btnExportLobbyRoundMd').textContent = `📄 导出第 ${lastR} 轮文字战报 (.md)`;
+      if ($('btnExportLobbyReplayHtml')) {
+        $('btnExportLobbyReplayHtml').textContent = `🎬 下载第 ${lastR} 轮回放 (.html)`;
+      }
+      $('btnExportLobbyRoundJson').textContent = `📦 导出第 ${lastR} 轮帧数据 (.json)`;
+      $('btnExportLobbyRoundMd').textContent = `📄 文字战报 (.md)`;
       renderReplayPickerInto($('replayPicker'), room);
-    } else {
-      $('lobbyStandingsBox')?.classList.add('hidden');
-      $('prevRoundReplayBox').classList.add('hidden');
     }
+    applyLobbyTabVisibility(hasCompletedRounds);
   }
 
   function renderMatchHeader() {
@@ -1994,6 +2239,7 @@
     state.feedEvents = [];
     $('gameOverlayBanner').classList.add('hidden');
     $('highlightToastBar')?.classList.add('hidden');
+    hideMatchLoadingStage();
     showView('viewMatch');
 
     player.isReplay = true;
@@ -2087,14 +2333,36 @@
   $('joinRole').onchange = syncJoinShareVisibility;
   syncJoinShareVisibility();
 
+  function setFormError(id, msg) {
+    const el = $(id);
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    } else {
+      el.textContent = '';
+      el.classList.add('hidden');
+    }
+  }
+
   $('btnCreateRoom').onclick = async () => {
+    const btn = $('btnCreateRoom');
+    setFormError('createRoomError', '');
+    const seats = Number($('createSeats').value);
+    if (!Number.isInteger(seats) || seats < 2 || seats > 32) {
+      const msg = '初始席位人数须在 2 至 32 人之间。';
+      setFormError('createRoomError', msg);
+      toast(msg, true);
+      return;
+    }
+    btn.disabled = true;
     try {
       const data = await api('/api/rooms', {
         method: 'POST',
         body: JSON.stringify({
           nickname: $('createNickname').value,
           passcode: $('createPasscode').value,
-          initialSeats: Number($('createSeats').value),
+          initialSeats: seats,
           iterationMinutes: Number($('createIterMin').value),
           powerupsOn: $('createPowerups').checked,
           progressiveScoring: $('createProgressive').checked,
@@ -2111,11 +2379,17 @@
       onRoomState(data.state);
       toast(`房间 ${data.code} 创建成功！`);
     } catch (err) {
+      setFormError('createRoomError', err.message);
       toast(err.message, true);
+    } finally {
+      btn.disabled = false;
     }
   };
 
   $('btnJoinRoom').onclick = async () => {
+    const btn = $('btnJoinRoom');
+    setFormError('joinRoomError', '');
+    btn.disabled = true;
     try {
       const code = $('joinCode').value.trim().toUpperCase();
       if (!code) throw new Error('请输入房间号');
@@ -2138,7 +2412,10 @@
         ? `已以观战身份加入房间 ${data.code}（不占参赛席位）`
         : `已加入房间 ${data.code}（参赛席 #${data.seatId}）`);
     } catch (err) {
+      setFormError('joinRoomError', err.message);
       toast(err.message, true);
+    } finally {
+      btn.disabled = false;
     }
   };
 
@@ -2640,9 +2917,25 @@
   $('btnCloseDoc').onclick = () => $('docModal').classList.add('hidden');
   document.querySelector('.modal-backdrop').onclick = () => $('docModal').classList.add('hidden');
 
-  // Load server public config (optional passcode prompt)
+  // Load server public config (optional passcode prompt & admin contact hint)
   api('/api/config').then(cfg => {
     if (cfg.requirePasscode) $('passcodeWrap').classList.remove('hidden');
+    if (cfg.passcodeHint && $('passcodeHintRow') && $('passcodeHintText')) {
+      $('passcodeHintText').textContent = cfg.passcodeHint;
+      $('passcodeHintRow').classList.remove('hidden');
+    }
+    if (cfg.contactId && $('btnCopyContactId')) {
+      const btn = $('btnCopyContactId');
+      btn.classList.remove('hidden');
+      btn.onclick = ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        copyText(cfg.contactId).then(
+          () => toast(`已复制管理员抖音号：${cfg.contactId}`),
+          err => toast(err.message, true)
+        );
+      };
+    }
   }).catch(() => {});
 
   // Auto-fill ?room=CODE

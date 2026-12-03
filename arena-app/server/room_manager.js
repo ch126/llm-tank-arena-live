@@ -17,6 +17,7 @@ const {
 
 const WORKER_PATH = path.join(__dirname, 'sim_worker.js');
 const DATA_DIR = path.join(__dirname, '..', 'data', 'matches');
+const MAX_ROOM_SEATS = 32;
 const PACKED_WEAPONS = ['Default', 'Laser', 'FragBomb', 'GatlingGun', 'HomingMissile', 'DeathRay', 'Mines', 'RCMissile', 'WallBreaker', 'Tribullet'];
 const WEAPON_INDEX = Object.fromEntries(PACKED_WEAPONS.map((w, i) => [w, i]));
 
@@ -267,7 +268,54 @@ class RoomManager {
     this.disconnectGraceMs = Number.isFinite(Number(opts.disconnectGraceMs))
       ? Math.max(20, Number(opts.disconnectGraceMs))
       : 3000;
+    this.emptyRoomTtlMs = Number.isFinite(Number(opts.emptyRoomTtlMs))
+      ? Math.max(100, Number(opts.emptyRoomTtlMs))
+      : 2 * 60 * 60 * 1000;
+    this.finishedRoomTtlMs = Number.isFinite(Number(opts.finishedRoomTtlMs))
+      ? Math.max(100, Number(opts.finishedRoomTtlMs))
+      : 6 * 60 * 60 * 1000;
+    this.idleRoomTtlMs = Number.isFinite(Number(opts.idleRoomTtlMs))
+      ? Math.max(100, Number(opts.idleRoomTtlMs))
+      : 12 * 60 * 60 * 1000;
     this.disconnectTimers = new Map(); // `${code}:${token}` -> Timeout
+    this.gcTimer = setInterval(() => {
+      try { this.cleanupStaleRooms(); } catch (_) {}
+    }, 15 * 60 * 1000);
+    if (this.gcTimer.unref) this.gcTimer.unref();
+  }
+
+  _touchRoom(room) {
+    if (room) room.lastActivityAt = Date.now();
+  }
+
+  cleanupStaleRooms(now = Date.now()) {
+    let evicted = 0;
+    for (const [code, room] of this.rooms.entries()) {
+      if (room.phase === 'ROUND_RUNNING') continue;
+      const set = this.sockets.get(code);
+      if (set && set.size > 0) continue;
+
+      const occupied = room.seats.filter(s => !!s.playerToken).length;
+      const spectators = room.spectators ? room.spectators.size : 0;
+      const lastAct = room.lastActivityAt || room.createdAt || now;
+      const isEmptyExpired = occupied === 0 && spectators === 0 && (now - lastAct) >= this.emptyRoomTtlMs;
+      const isFinishedExpired = room.phase === 'FINISHED' && (now - (room.finishedAt || lastAct)) >= this.finishedRoomTtlMs;
+      const isIdleExpired = (now - lastAct) >= this.idleRoomTtlMs;
+
+      if (isEmptyExpired || isFinishedExpired || isIdleExpired) {
+        if (room.iterationTimer) {
+          clearTimeout(room.iterationTimer);
+          room.iterationTimer = null;
+        }
+        room.prefetchedPacks?.clear();
+        room.liveState = null;
+        room.rounds = [];
+        this.rooms.delete(code);
+        this.sockets.delete(code);
+        evicted += 1;
+      }
+    }
+    return evicted;
   }
 
   _clearDisconnectTimer(code, token) {
@@ -291,6 +339,10 @@ class RoomManager {
   }
 
   destroy() {
+    if (this.gcTimer) {
+      clearInterval(this.gcTimer);
+      this.gcTimer = null;
+    }
     for (const timer of this.disconnectTimers.values()) {
       clearTimeout(timer);
     }
@@ -307,7 +359,11 @@ class RoomManager {
     let code = genCode();
     while (this.rooms.has(code)) code = genCode();
 
-    const initialSeats = Math.max(2, Number(opts.initialSeats) || 4);
+    const rawSeats = opts.initialSeats == null || opts.initialSeats === '' ? 4 : Number(opts.initialSeats);
+    if (!Number.isFinite(rawSeats) || !Number.isInteger(rawSeats) || rawSeats < 2 || rawSeats > MAX_ROOM_SEATS) {
+      throw new Error(`初始席位人数须为 2 至 ${MAX_ROOM_SEATS} 之间的整数。`);
+    }
+    const initialSeats = rawSeats;
     const iterMinRaw = Number(opts.iterationMinutes);
     const iterationMinutes = Number.isFinite(iterMinRaw)
       ? Math.max(0.01, Math.min(60, iterMinRaw))
@@ -339,9 +395,12 @@ class RoomManager {
     seats[0].isHost = true;
     seats[0].shareSourceAfterMatch = opts.shareSourceAfterMatch === true;
 
+    const nowTs = Date.now();
     const room = {
       code,
-      createdAt: Date.now(),
+      createdAt: nowTs,
+      lastActivityAt: nowTs,
+      finishedAt: null,
       baseSeed: crypto.randomInt(1000, 90000),
       hostToken,
       phase: 'LOBBY', // LOBBY | ROUND_RUNNING | ITERATING | FINISHED
@@ -414,11 +473,13 @@ class RoomManager {
         if (existing) {
           existing.connected = true;
           if (opts.nickname) existing.nickname = nickname;
+          this._touchRoom(room);
           this.broadcastRoomState(room);
           return { room, token: reqToken, role: 'player', seatId: existing.seatId };
         }
       }
       if (role !== 'player' && room.spectators.has(reqToken)) {
+        this._touchRoom(room);
         return { room, token: reqToken, role: 'spectator', seatId: null };
       }
     }
@@ -426,6 +487,7 @@ class RoomManager {
     if (role === 'spectator' || (room.phase !== 'LOBBY' && room.phase !== 'ITERATING')) {
       const token = genToken();
       room.spectators.set(token, { nickname });
+      this._touchRoom(room);
       this.broadcastRoomState(room);
       return { room, token, role: 'spectator', seatId: null };
     }
@@ -445,6 +507,7 @@ class RoomManager {
       empty.isHost = true;
       room.hostToken = token;
     }
+    this._touchRoom(room);
     this.broadcastRoomState(room);
     return { room, token, role: 'player', seatId: empty.seatId };
   }
@@ -453,6 +516,8 @@ class RoomManager {
     const room = this.getRoom(code);
     if (!room || !token) return { ok: true, alreadyLeft: true };
 
+    this._touchRoom(room);
+    this._touchRoom(room);
     this._clearDisconnectTimer(room.code, token);
     this._closeTokensSockets(room.code, token, 4001, 'Left room');
 
@@ -502,6 +567,9 @@ class RoomManager {
     if (!Number.isInteger(target) || target < 2) {
       throw new Error('房间人数至少为 2 人。');
     }
+    if (target > MAX_ROOM_SEATS) {
+      throw new Error(`房间人数上限为 ${MAX_ROOM_SEATS} 人。`);
+    }
     if (target < occupiedCount) {
       throw new Error(`缩减人数不能小于当前房间内已有选手数（${occupiedCount} 人）。`);
     }
@@ -524,6 +592,7 @@ class RoomManager {
       }
     }
 
+    this._touchRoom(room);
     this.broadcastRoomState(room);
     return room.seats.length;
   }
@@ -547,6 +616,7 @@ class RoomManager {
       }
     }
     room.config.mapSize = nextSize;
+    this._touchRoom(room);
     this.broadcastRoomState(room);
     return {
       mapSize: room.config.mapSize,
@@ -600,6 +670,7 @@ class RoomManager {
     };
     seat.ready = false;
 
+    this._touchRoom(room);
     this.broadcastRoomState(room);
     return { ...report, version: targetVer, diffStats };
   }
@@ -631,6 +702,7 @@ class RoomManager {
       preflight: prev.preflight,
     };
     seat.ready = true;
+    this._touchRoom(room);
     this.broadcastRoomState(room);
     this._checkAutoStartOnAllReady(room);
   }
@@ -659,6 +731,7 @@ class RoomManager {
     }
 
     seat.ready = !!readyFlag;
+    this._touchRoom(room);
     this.broadcastRoomState(room);
     if (seat.ready && room.phase === 'ITERATING') {
       this._checkAutoStartOnAllReady(room);
@@ -727,6 +800,7 @@ class RoomManager {
     }
     room.iterationDeadline = null;
     room.phase = 'ROUND_RUNNING';
+    this._touchRoom(room);
     this.broadcastRoomState(room);
 
     // Run round asynchronously while returning HTTP response promptly
@@ -1041,7 +1115,14 @@ class RoomManager {
     }
 
     room.liveState = null;
+    for (const prevR of room.rounds) {
+      for (const g of prevR.games || []) {
+        g._wireCache = null;
+        g._packedCache = null;
+      }
+    }
     room.rounds.push({ roundNo, weight: roundWeight, games: roundGames });
+    this._touchRoom(room);
 
     if (roundNo < room.maxRounds) {
       room.currentRound = roundNo + 1;
@@ -1066,6 +1147,8 @@ class RoomManager {
       this.broadcastRoomState(room);
     } else {
       room.phase = 'FINISHED';
+      room.finishedAt = Date.now();
+      this._touchRoom(room);
       const standings = aggregateStandings(occupied, room.rounds);
       room.honors = computeHonors(standings, room.rounds);
       this._saveMatchArchive(room, standings);
@@ -1392,6 +1475,7 @@ class RoomManager {
       return;
     }
 
+    this._touchRoom(room);
     this._clearDisconnectTimer(room.code, token);
     const set = this.sockets.get(room.code);
     const client = { ws, token };
@@ -1437,7 +1521,8 @@ class RoomManager {
       }
 
       const key = `${room.code}:${token}`;
-      this._clearDisconnectTimer(room.code, token);
+      this._touchRoom(room);
+    this._clearDisconnectTimer(room.code, token);
       const timer = setTimeout(() => {
         this.disconnectTimers.delete(key);
         const activeSet = this.sockets.get(room.code);
@@ -1460,6 +1545,7 @@ class RoomManager {
   }
 
   broadcastEvent(room, msg) {
+    this._touchRoom(room);
     const set = this.sockets.get(room.code);
     if (!set) return;
     const raw = JSON.stringify(msg);
@@ -1471,4 +1557,4 @@ class RoomManager {
   }
 }
 
-module.exports = { RoomManager };
+module.exports = { RoomManager, MAX_ROOM_SEATS };
